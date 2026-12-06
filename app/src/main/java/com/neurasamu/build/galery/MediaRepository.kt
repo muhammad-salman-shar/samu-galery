@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RadialGradient
@@ -44,7 +45,8 @@ object MediaRepository {
                     MediaStore.Images.Media._ID,
                     MediaStore.Images.Media.DISPLAY_NAME,
                     MediaStore.Images.Media.WIDTH,
-                    MediaStore.Images.Media.HEIGHT
+                    MediaStore.Images.Media.HEIGHT,
+                    MediaStore.Images.Media.ORIENTATION
                 )
                 val sort = "${MediaStore.Images.Media.DATE_ADDED} DESC"
                 context.contentResolver.query(
@@ -58,12 +60,17 @@ object MediaRepository {
                     val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
                     val wCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
                     val hCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
+                    val oCol = cursor.getColumnIndex(MediaStore.Images.Media.ORIENTATION)
                     while (cursor.moveToNext() && result.size < maxCount) {
                         val id = cursor.getLong(idCol)
                         val rawName = cursor.getString(nameCol) ?: "Photo $id"
                         val title = rawName.substringBeforeLast('.').replace('_', ' ').replace('-', ' ').trim()
-                        val w = cursor.getInt(wCol).takeIf { it > 0 } ?: 1200
-                        val h = cursor.getInt(hCol).takeIf { it > 0 } ?: 900
+                        var w = cursor.getInt(wCol).takeIf { it > 0 } ?: 1200
+                        var h = cursor.getInt(hCol).takeIf { it > 0 } ?: 900
+                        val rot = if (oCol >= 0) cursor.getInt(oCol) else 0
+                        if (rot == 90 || rot == 270) {
+                            val tmp = w; w = h; h = tmp
+                        }
                         val uri = ContentUris.withAppendedId(
                             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                             id
@@ -72,7 +79,6 @@ object MediaRepository {
                     }
                 }
             } catch (_: Throwable) {
-                // Safe fallback handled below
             }
             if (result.isEmpty()) createProceduralGallery() else result
         }
@@ -81,17 +87,20 @@ object MediaRepository {
         withContext(Dispatchers.IO) {
             val result = ArrayList<MediaItem>()
             try {
-                val projection = arrayOf(
-                    MediaStore.Video.Media._ID,
-                    MediaStore.Video.Media.DISPLAY_NAME,
-                    MediaStore.Video.Media.WIDTH,
-                    MediaStore.Video.Media.HEIGHT,
-                    MediaStore.Video.Media.DURATION
-                )
+                val cols = ArrayList<String>().apply {
+                    add(MediaStore.Video.Media._ID)
+                    add(MediaStore.Video.Media.DISPLAY_NAME)
+                    add(MediaStore.Video.Media.WIDTH)
+                    add(MediaStore.Video.Media.HEIGHT)
+                    add(MediaStore.Video.Media.DURATION)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        add(MediaStore.Video.Media.ORIENTATION)
+                    }
+                }
                 val sort = "${MediaStore.Video.Media.DATE_ADDED} DESC"
                 context.contentResolver.query(
                     MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                    projection,
+                    cols.toTypedArray(),
                     null,
                     null,
                     sort
@@ -101,12 +110,20 @@ object MediaRepository {
                     val wCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.WIDTH)
                     val hCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.HEIGHT)
                     val durCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
+                    val oCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        cursor.getColumnIndex(MediaStore.Video.Media.ORIENTATION)
+                    } else -1
+
                     while (cursor.moveToNext() && result.size < maxCount) {
                         val id = cursor.getLong(idCol)
                         val rawName = cursor.getString(nameCol) ?: "Video $id"
                         val title = rawName.substringBeforeLast('.').replace('_', ' ').replace('-', ' ').trim()
-                        val w = cursor.getInt(wCol).takeIf { it > 0 } ?: 1920
-                        val h = cursor.getInt(hCol).takeIf { it > 0 } ?: 1080
+                        var w = cursor.getInt(wCol).takeIf { it > 0 } ?: 1920
+                        var h = cursor.getInt(hCol).takeIf { it > 0 } ?: 1080
+                        val rot = if (oCol >= 0) cursor.getInt(oCol) else 0
+                        if (rot == 90 || rot == 270) {
+                            val tmp = w; w = h; h = tmp
+                        }
                         val dur = cursor.getLong(durCol).coerceAtLeast(0L)
                         val uri = ContentUris.withAppendedId(
                             MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
@@ -116,15 +133,22 @@ object MediaRepository {
                     }
                 }
             } catch (_: Throwable) {
-                // Ignore if permission not granted yet
             }
             result
         }
 
     fun createProceduralGallery(): List<MediaItem> {
         return curatedTitles.mapIndexed { idx, name ->
-            val w = if (idx % 3 == 1) 768 else 1024
-            val h = if (idx % 3 == 1) 1024 else if (idx % 3 == 2) 1024 else 768
+            val w = when (idx % 3) {
+                0 -> 1280 // 16:9 landscape
+                1 -> 800  // 3:4 portrait
+                else -> 1024 // 1:1 square
+            }
+            val h = when (idx % 3) {
+                0 -> 720
+                1 -> 1066
+                else -> 1024
+            }
             MediaItem(
                 id = -(idx + 1L),
                 uri = null,
@@ -137,47 +161,100 @@ object MediaRepository {
         }
     }
 
-    fun decodeWallBitmap(context: Context, item: MediaItem, maxDim: Int = 512): Bitmap? {
+    // Preserves 100% original aspect ratio & EXIF orientation (never square-cropped!)
+    fun decodeWallBitmap(context: Context, item: MediaItem, maxDim: Int = 640): Bitmap? {
         if (item.uri == null) {
             return generateProceduralArt(item.proceduralIndex.coerceAtLeast(0), maxDim, item.aspectRatio)
         }
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                try {
-                    return context.contentResolver.loadThumbnail(item.uri, Size(maxDim, maxDim), null)
-                } catch (_: Throwable) {
-                    // Fall through to manual decode
-                }
-            }
             if (item.isVideo) {
-                val retriever = MediaMetadataRetriever()
-                try {
-                    retriever.setDataSource(context, item.uri)
-                    val frame = retriever.getFrameAtTime(500_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    if (frame != null) scaleDown(frame, maxDim) else null
-                } finally {
-                    try { retriever.release() } catch (_: Throwable) {}
-                }
+                decodeVideoPoster(context, item.uri, maxDim)
             } else {
-                decodeSampledImage(context, item.uri, maxDim)
+                decodeExactAspectImage(context, item.uri, maxDim)
             }
         } catch (_: Throwable) {
             generateProceduralArt((item.id.toInt() and 0x7FFFFFFF) % curatedTitles.size, maxDim, item.aspectRatio)
         }
     }
 
-    fun decodeHighResImage(context: Context, item: MediaItem, maxDim: Int = 1600): Bitmap? {
+    // Fast lightweight thumbnail for the 4x4 Media Picker Window
+    fun decodeGridThumb(context: Context, item: MediaItem, sizePx: Int = 220): Bitmap? {
+        if (item.uri == null) {
+            return generateProceduralArt(item.proceduralIndex.coerceAtLeast(0), sizePx, 1f)
+        }
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    return context.contentResolver.loadThumbnail(item.uri, Size(sizePx, sizePx), null)
+                } catch (_: Throwable) {
+                }
+            }
+            if (item.isVideo) {
+                decodeVideoPoster(context, item.uri, sizePx)
+            } else {
+                decodeExactAspectImage(context, item.uri, sizePx)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun decodeHighResImage(context: Context, item: MediaItem, maxDim: Int = 1800): Bitmap? {
         if (item.uri == null) {
             return generateProceduralArt(item.proceduralIndex.coerceAtLeast(0), 1024, item.aspectRatio)
         }
         return try {
-            decodeSampledImage(context, item.uri, maxDim)
+            decodeExactAspectImage(context, item.uri, maxDim)
         } catch (_: Throwable) {
             decodeWallBitmap(context, item, 768)
         }
     }
 
-    private fun decodeSampledImage(context: Context, uri: android.net.Uri, maxDim: Int): Bitmap? {
+    private fun decodeVideoPoster(context: Context, uri: android.net.Uri, maxDim: Int): Bitmap? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, uri)
+            val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(
+                    500_000L,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    maxDim,
+                    maxDim
+                )
+            } else {
+                retriever.getFrameAtTime(500_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            }
+            if (frame != null) scaleDown(frame, maxDim) else null
+        } finally {
+            try { retriever.release() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun decodeExactAspectImage(context: Context, uri: android.net.Uri, maxDim: Int): Bitmap? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                val src = ImageDecoder.createSource(context.contentResolver, uri)
+                return ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val w = info.size.width
+                    val h = info.size.height
+                    val longest = max(w, h)
+                    if (longest > maxDim && longest > 0) {
+                        val scale = maxDim.toFloat() / longest.toFloat()
+                        decoder.setTargetSize(
+                            max(2, (w * scale).toInt()),
+                            max(2, (h * scale).toInt())
+                        )
+                    }
+                }
+            } catch (_: Throwable) {
+                // Fall through to BitmapFactory
+            }
+        }
+        return decodeSampledImageLegacy(context, uri, maxDim)
+    }
+
+    private fun decodeSampledImageLegacy(context: Context, uri: android.net.Uri, maxDim: Int): Bitmap? {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use {
             BitmapFactory.decodeStream(it, null, opts)
@@ -213,14 +290,15 @@ object MediaRepository {
     }
 
     fun generateProceduralArt(seed: Int, maxDim: Int, aspect: Float): Bitmap {
+        val safeAspect = aspect.coerceIn(0.45f, 2.4f)
         val w: Int
         val h: Int
-        if (aspect >= 1f) {
+        if (safeAspect >= 1f) {
             w = maxDim
-            h = max(64, (maxDim / aspect).toInt())
+            h = max(64, (maxDim / safeAspect).toInt())
         } else {
             h = maxDim
-            w = max(64, (maxDim * aspect).toInt())
+            w = max(64, (maxDim * safeAspect).toInt())
         }
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)

@@ -81,11 +81,9 @@ class LitShader {
                 vec3 n = normalize(vNormal);
                 vec3 viewDir = normalize(uCameraPos - vWorldPos);
 
-                // Directional skylight / ambient
                 float ndl = max(dot(n, normalize(uSunDir)), 0.0);
                 vec3 lighting = uAmbientColor + uSunColor * ndl;
 
-                // Dynamic player-following gallery spotlight glow (super fast, zero shadow-map lag)
                 vec3 toLight = uLightPos - vWorldPos;
                 float dist = length(toLight);
                 vec3 lDir = toLight / max(dist, 0.001);
@@ -93,7 +91,6 @@ class LitShader {
                 float diff = max(dot(n, lDir), 0.0);
                 lighting += uLightColor * diff * atten;
 
-                // Subtle luxury floor/brass sheen
                 if (uSpecular > 0.01) {
                     vec3 halfVec = normalize(lDir + viewDir);
                     float spec = pow(max(dot(n, halfVec), 0.0), 28.0) * uSpecular;
@@ -102,7 +99,6 @@ class LitShader {
 
                 vec3 color = albedo * lighting + albedo * uEmissive;
 
-                // Smooth architectural fog
                 float camDist = length(uCameraPos - vWorldPos);
                 float fogFactor = clamp((camDist - uFogNear) / max(uFogFar - uFogNear, 0.1), 0.0, 1.0);
                 color = mix(color, uFogColor, fogFactor);
@@ -151,6 +147,7 @@ class VideoOesShader {
     val uMvp: Int
     val uTexMatrix: Int
     val uTexture: Int
+    val uGlare: Int
 
     init {
         val vs = """
@@ -159,7 +156,9 @@ class VideoOesShader {
             uniform mat4 uMvp;
             uniform mat4 uTexMatrix;
             varying vec2 vUv;
+            varying vec2 vRawUv;
             void main() {
+                vRawUv = aUv;
                 vUv = (uTexMatrix * vec4(aUv.x, 1.0 - aUv.y, 0.0, 1.0)).xy;
                 gl_Position = uMvp * vec4(aPos, 1.0);
             }
@@ -169,9 +168,20 @@ class VideoOesShader {
             #extension GL_OES_EGL_image_external : require
             precision mediump float;
             varying vec2 vUv;
+            varying vec2 vRawUv;
             uniform samplerExternalOES uTexture;
+            uniform float uGlare;
             void main() {
-                gl_FragColor = texture2D(uTexture, vUv);
+                vec3 col = texture2D(uTexture, vUv).rgb;
+                if (uGlare > 0.01) {
+                    // Realistic warm bulb reflection coming from the left wall in Day mode
+                    float leftWash = pow(max(0.0, 1.0 - vRawUv.x * 1.15), 1.6);
+                    float streak = exp(-pow((vRawUv.x * 0.85 + vRawUv.y * 0.45 - 0.52) * 4.2, 2.0));
+                    vec3 bulbCol = vec3(1.0, 0.94, 0.82);
+                    float glareAmt = clamp((leftWash * 0.48 + streak * 0.34 + 0.14) * uGlare, 0.0, 0.65);
+                    col = mix(col, bulbCol, glareAmt);
+                }
+                gl_FragColor = vec4(col, 1.0);
             }
         """.trimIndent()
 
@@ -181,6 +191,7 @@ class VideoOesShader {
         uMvp = GLES20.glGetUniformLocation(programId, "uMvp")
         uTexMatrix = GLES20.glGetUniformLocation(programId, "uTexMatrix")
         uTexture = GLES20.glGetUniformLocation(programId, "uTexture")
+        uGlare = GLES20.glGetUniformLocation(programId, "uGlare")
     }
 
     fun use() {

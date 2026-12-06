@@ -3,9 +3,9 @@ package com.neurasamu.build.galery
 import android.net.Uri
 
 enum class RoomType(val title: String, val subtitle: String) {
-    LOBBY("Central Lobby", "Choose a wing or walk through a portal"),
+    LOBBY("Central Lobby", "Open a gate to explore each wing"),
     PHOTOS("Photos Gallery", "Curated 3D exhibition corridor"),
-    VIDEOS("3D Cinema", "Private theater with live playback")
+    VIDEOS("Cinema Room", "Private theater with live playback")
 }
 
 enum class FpsTarget(val label: String, val fps: Int) {
