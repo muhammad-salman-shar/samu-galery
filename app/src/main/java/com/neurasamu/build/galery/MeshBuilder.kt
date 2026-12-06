@@ -100,32 +100,31 @@ object MeshBuilder {
 
     fun createUnitBox(): GlMesh {
         val v = floatArrayOf(
-            // Front (+Z)
             -0.5f, -0.5f,  0.5f,  0f, 0f, 1f,  0f, 1f,
              0.5f, -0.5f,  0.5f,  0f, 0f, 1f,  1f, 1f,
              0.5f,  0.5f,  0.5f,  0f, 0f, 1f,  1f, 0f,
             -0.5f,  0.5f,  0.5f,  0f, 0f, 1f,  0f, 0f,
-            // Back (-Z)
+
              0.5f, -0.5f, -0.5f,  0f, 0f, -1f, 0f, 1f,
             -0.5f, -0.5f, -0.5f,  0f, 0f, -1f, 1f, 1f,
             -0.5f,  0.5f, -0.5f,  0f, 0f, -1f, 1f, 0f,
              0.5f,  0.5f, -0.5f,  0f, 0f, -1f, 0f, 0f,
-            // Left (-X)
+
             -0.5f, -0.5f, -0.5f, -1f, 0f, 0f,  0f, 1f,
             -0.5f, -0.5f,  0.5f, -1f, 0f, 0f,  1f, 1f,
             -0.5f,  0.5f,  0.5f, -1f, 0f, 0f,  1f, 0f,
             -0.5f,  0.5f, -0.5f, -1f, 0f, 0f,  0f, 0f,
-            // Right (+X)
+
              0.5f, -0.5f,  0.5f,  1f, 0f, 0f,  0f, 1f,
              0.5f, -0.5f, -0.5f,  1f, 0f, 0f,  1f, 1f,
              0.5f,  0.5f, -0.5f,  1f, 0f, 0f,  1f, 0f,
              0.5f,  0.5f,  0.5f,  1f, 0f, 0f,  0f, 0f,
-            // Top (+Y)
+
             -0.5f,  0.5f,  0.5f,  0f, 1f, 0f,  0f, 1f,
              0.5f,  0.5f,  0.5f,  0f, 1f, 0f,  1f, 1f,
              0.5f,  0.5f, -0.5f,  0f, 1f, 0f,  1f, 0f,
             -0.5f,  0.5f, -0.5f,  0f, 1f, 0f,  0f, 0f,
-            // Bottom (-Y)
+
             -0.5f, -0.5f, -0.5f,  0f, -1f, 0f, 0f, 1f,
              0.5f, -0.5f, -0.5f,  0f, -1f, 0f, 1f, 1f,
              0.5f, -0.5f,  0.5f,  0f, -1f, 0f, 1f, 0f,
@@ -145,7 +144,6 @@ object MeshBuilder {
         return GlMesh(v, idx)
     }
 
-    // Smooth 3D cylinder aligned along Z axis (radius 0.5, depth 1.0) — ideal for speaker woofers, rings & ports
     fun createUnitCylinderZ(segments: Int = 24): GlMesh {
         val verts = ArrayList<Float>()
         val inds = ArrayList<Short>()
@@ -157,12 +155,10 @@ object MeshBuilder {
             return idx
         }
 
-        // Side wall
         val sideStart = (verts.size / 8)
         for (i in 0..segments) {
             val a = (2.0 * PI * i / segments).toFloat()
-            val cx = cos(a)
-            val cy = sin(a)
+            val cx = cos(a); val cy = sin(a)
             val u = i.toFloat() / segments
             addVert(0.5f * cx, 0.5f * cy, 0.5f, cx, cy, 0f, u, 0f)
             addVert(0.5f * cx, 0.5f * cy, -0.5f, cx, cy, 0f, u, 1f)
@@ -176,40 +172,31 @@ object MeshBuilder {
             inds.add(p2); inds.add(p1); inds.add(p3)
         }
 
-        // Front cap (+Z)
         val frontCenter = addVert(0f, 0f, 0.5f, 0f, 0f, 1f, 0.5f, 0.5f)
         val frontRimStart = (verts.size / 8)
         for (i in 0..segments) {
             val a = (2.0 * PI * i / segments).toFloat()
-            val cx = cos(a)
-            val cy = sin(a)
+            val cx = cos(a); val cy = sin(a)
             addVert(0.5f * cx, 0.5f * cy, 0.5f, 0f, 0f, 1f, 0.5f + 0.5f * cx, 0.5f - 0.5f * cy)
         }
         for (i in 0 until segments) {
-            inds.add(frontCenter)
-            inds.add((frontRimStart + i).toShort())
-            inds.add((frontRimStart + i + 1).toShort())
+            inds.add(frontCenter); inds.add((frontRimStart + i).toShort()); inds.add((frontRimStart + i + 1).toShort())
         }
 
-        // Back cap (-Z)
         val backCenter = addVert(0f, 0f, -0.5f, 0f, 0f, -1f, 0.5f, 0.5f)
         val backRimStart = (verts.size / 8)
         for (i in 0..segments) {
             val a = (2.0 * PI * i / segments).toFloat()
-            val cx = cos(a)
-            val cy = sin(a)
+            val cx = cos(a); val cy = sin(a)
             addVert(0.5f * cx, 0.5f * cy, -0.5f, 0f, 0f, -1f, 0.5f + 0.5f * cx, 0.5f - 0.5f * cy)
         }
         for (i in 0 until segments) {
-            inds.add(backCenter)
-            inds.add((backRimStart + i + 1).toShort())
-            inds.add((backRimStart + i).toShort())
+            inds.add(backCenter); inds.add((backRimStart + i + 1).toShort()); inds.add((backRimStart + i).toShort())
         }
 
         return GlMesh(verts.toFloatArray(), inds.toShortArray())
     }
 
-    // Smooth 3D cylinder aligned along Y axis (radius 0.5, height 1.0) — ideal for wall bulbs, feet & lamps
     fun createUnitCylinderY(segments: Int = 20): GlMesh {
         val verts = ArrayList<Float>()
         val inds = ArrayList<Short>()
@@ -224,8 +211,7 @@ object MeshBuilder {
         val sideStart = (verts.size / 8)
         for (i in 0..segments) {
             val a = (2.0 * PI * i / segments).toFloat()
-            val cx = cos(a)
-            val cz = sin(a)
+            val cx = cos(a); val cz = sin(a)
             val u = i.toFloat() / segments
             addVert(0.5f * cx, 0.5f, 0.5f * cz, cx, 0f, cz, u, 0f)
             addVert(0.5f * cx, -0.5f, 0.5f * cz, cx, 0f, cz, u, 1f)
@@ -243,30 +229,55 @@ object MeshBuilder {
         val topRimStart = (verts.size / 8)
         for (i in 0..segments) {
             val a = (2.0 * PI * i / segments).toFloat()
-            val cx = cos(a)
-            val cz = sin(a)
+            val cx = cos(a); val cz = sin(a)
             addVert(0.5f * cx, 0.5f, 0.5f * cz, 0f, 1f, 0f, 0.5f + 0.5f * cx, 0.5f + 0.5f * cz)
         }
         for (i in 0 until segments) {
-            inds.add(topCenter)
-            inds.add((topRimStart + i + 1).toShort())
-            inds.add((topRimStart + i).toShort())
+            inds.add(topCenter); inds.add((topRimStart + i + 1).toShort()); inds.add((topRimStart + i).toShort())
         }
 
         val botCenter = addVert(0f, -0.5f, 0f, 0f, -1f, 0f, 0.5f, 0.5f)
         val botRimStart = (verts.size / 8)
         for (i in 0..segments) {
             val a = (2.0 * PI * i / segments).toFloat()
-            val cx = cos(a)
-            val cz = sin(a)
+            val cx = cos(a); val cz = sin(a)
             addVert(0.5f * cx, -0.5f, 0.5f * cz, 0f, -1f, 0f, 0.5f + 0.5f * cx, 0.5f + 0.5f * cz)
         }
         for (i in 0 until segments) {
-            inds.add(botCenter)
-            inds.add((botRimStart + i).toShort())
-            inds.add((botRimStart + i + 1).toShort())
+            inds.add(botCenter); inds.add((botRimStart + i).toShort()); inds.add((botRimStart + i + 1).toShort())
         }
 
+        return GlMesh(verts.toFloatArray(), inds.toShortArray())
+    }
+
+    // Smooth 3D sphere (diameter 1.0) — used for Disco Ball & round wall bulbs
+    fun createUnitSphere(stacks: Int = 12, slices: Int = 20): GlMesh {
+        val verts = ArrayList<Float>()
+        val inds = ArrayList<Short>()
+        for (st in 0..stacks) {
+            val phi = (PI * st / stacks).toFloat()
+            val y = cos(phi)
+            val r = sin(phi)
+            for (sl in 0..slices) {
+                val theta = (2.0 * PI * sl / slices).toFloat()
+                val x = r * cos(theta)
+                val z = r * sin(theta)
+                verts.add(0.5f * x); verts.add(0.5f * y); verts.add(0.5f * z)
+                verts.add(x); verts.add(y); verts.add(z)
+                verts.add(sl.toFloat() / slices); verts.add(st.toFloat() / stacks)
+            }
+        }
+        val ring = slices + 1
+        for (st in 0 until stacks) {
+            for (sl in 0 until slices) {
+                val p0 = (st * ring + sl).toShort()
+                val p1 = ((st + 1) * ring + sl).toShort()
+                val p2 = (st * ring + sl + 1).toShort()
+                val p3 = ((st + 1) * ring + sl + 1).toShort()
+                inds.add(p0); inds.add(p1); inds.add(p2)
+                inds.add(p2); inds.add(p1); inds.add(p3)
+            }
+        }
         return GlMesh(verts.toFloatArray(), inds.toShortArray())
     }
 }

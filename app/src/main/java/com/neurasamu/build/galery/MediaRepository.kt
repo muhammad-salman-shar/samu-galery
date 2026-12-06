@@ -12,15 +12,21 @@ import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.media.MediaMetadataRetriever
+import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.util.Size
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.math.max
 import kotlin.math.min
 
 object MediaRepository {
+
+    private const val PREF_NAME = "samu_custom_rooms"
+    private const val KEY_ROOMS_JSON = "rooms_v1"
 
     private val curatedTitles = listOf(
         "Aurora Horizon",
@@ -137,12 +143,141 @@ object MediaRepository {
             result
         }
 
+    suspend fun loadAudios(context: Context, maxCount: Int = 500): List<MediaItem> =
+        withContext(Dispatchers.IO) {
+            val result = ArrayList<MediaItem>()
+            try {
+                val projection = arrayOf(
+                    MediaStore.Audio.Media._ID,
+                    MediaStore.Audio.Media.TITLE,
+                    MediaStore.Audio.Media.DISPLAY_NAME,
+                    MediaStore.Audio.Media.ARTIST,
+                    MediaStore.Audio.Media.DURATION
+                )
+                val sort = "${MediaStore.Audio.Media.DATE_ADDED} DESC"
+                context.contentResolver.query(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    null,
+                    null,
+                    sort
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                    val titleCol = cursor.getColumnIndex(MediaStore.Audio.Media.TITLE)
+                    val nameCol = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+                    val artistCol = cursor.getColumnIndex(MediaStore.Audio.Media.ARTIST)
+                    val durCol = cursor.getColumnIndex(MediaStore.Audio.Media.DURATION)
+                    while (cursor.moveToNext() && result.size < maxCount) {
+                        val id = cursor.getLong(idCol)
+                        val dur = if (durCol >= 0) cursor.getLong(durCol).coerceAtLeast(0L) else 0L
+                        val rawTitle = if (titleCol >= 0) cursor.getString(titleCol) else null
+                        val rawName = if (nameCol >= 0) cursor.getString(nameCol) else null
+                        val cleanTitle = (rawTitle?.takeIf { it.isNotBlank() && it != "<unknown>" }
+                            ?: rawName?.substringBeforeLast('.')
+                            ?: "Track $id").replace('_', ' ').trim()
+                        val rawArtist = if (artistCol >= 0) cursor.getString(artistCol) else null
+                        val cleanArtist = rawArtist?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: "Audio Track"
+                        val uri = ContentUris.withAppendedId(
+                            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                            id
+                        )
+                        result.add(
+                            MediaItem(
+                                id = 5_000_000_000L + id,
+                                uri = uri,
+                                title = cleanTitle,
+                                isVideo = false,
+                                width = 1024,
+                                height = 1024,
+                                durationMs = dur,
+                                proceduralIndex = -1,
+                                isAudio = true,
+                                artist = cleanArtist
+                            )
+                        )
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            result
+        }
+
+    fun saveCustomRooms(context: Context, rooms: List<CustomRoomFolder>) {
+        try {
+            val arr = JSONArray()
+            for (r in rooms) {
+                val obj = JSONObject()
+                obj.put("id", r.id)
+                obj.put("name", r.name)
+                val itemsArr = JSONArray()
+                for (it in r.items) {
+                    val io = JSONObject()
+                    io.put("id", it.id)
+                    io.put("uri", it.uri?.toString() ?: "")
+                    io.put("title", it.title)
+                    io.put("isVideo", it.isVideo)
+                    io.put("isAudio", it.isAudio)
+                    io.put("w", it.width)
+                    io.put("h", it.height)
+                    io.put("dur", it.durationMs)
+                    io.put("artist", it.artist)
+                    itemsArr.put(io)
+                }
+                obj.put("items", itemsArr)
+                arr.put(obj)
+            }
+            context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_ROOMS_JSON, arr.toString())
+                .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun loadCustomRooms(context: Context): MutableList<CustomRoomFolder> {
+        val out = mutableListOf<CustomRoomFolder>()
+        try {
+            val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_ROOMS_JSON, null) ?: return out
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val id = obj.optString("id", "room_$i")
+                val name = obj.optString("name", "Room ${i + 1}")
+                val itemsArr = obj.optJSONArray("items") ?: JSONArray()
+                val list = mutableListOf<MediaItem>()
+                for (j in 0 until itemsArr.length()) {
+                    val io = itemsArr.getJSONObject(j)
+                    val uriStr = io.optString("uri", "")
+                    val uri = if (uriStr.isNotBlank()) Uri.parse(uriStr) else null
+                    list.add(
+                        MediaItem(
+                            id = io.optLong("id", System.nanoTime()),
+                            uri = uri,
+                            title = io.optString("title", "Item"),
+                            isVideo = io.optBoolean("isVideo", false),
+                            width = io.optInt("w", 1200),
+                            height = io.optInt("h", 900),
+                            durationMs = io.optLong("dur", 0L),
+                            proceduralIndex = -1,
+                            isAudio = io.optBoolean("isAudio", false),
+                            artist = io.optString("artist", "")
+                        )
+                    )
+                }
+                out.add(CustomRoomFolder(id, name, list))
+            }
+        } catch (_: Throwable) {
+        }
+        return out
+    }
+
     fun createProceduralGallery(): List<MediaItem> {
         return curatedTitles.mapIndexed { idx, name ->
             val w = when (idx % 3) {
-                0 -> 1280 // 16:9 landscape
-                1 -> 800  // 3:4 portrait
-                else -> 1024 // 1:1 square
+                0 -> 1280
+                1 -> 800
+                else -> 1024
             }
             val h = when (idx % 3) {
                 0 -> 720
@@ -161,24 +296,29 @@ object MediaRepository {
         }
     }
 
-    // Preserves 100% original aspect ratio & EXIF orientation (never square-cropped!)
-    fun decodeWallBitmap(context: Context, item: MediaItem, maxDim: Int = 640): Bitmap? {
+    // High-clarity 1280px wall decode so text on screenshots & IDs stays razor-sharp!
+    fun decodeWallBitmap(context: Context, item: MediaItem, maxDim: Int = 1280): Bitmap? {
         if (item.uri == null) {
-            return generateProceduralArt(item.proceduralIndex.coerceAtLeast(0), maxDim, item.aspectRatio)
+            return generateProceduralArt(item.proceduralIndex.coerceAtLeast(0), min(maxDim, 900), item.aspectRatio)
+        }
+        if (item.isAudio) {
+            return generateAudioArt(item.title, item.artist, 512)
         }
         return try {
             if (item.isVideo) {
-                decodeVideoPoster(context, item.uri, maxDim)
+                decodeVideoPoster(context, item.uri, min(maxDim, 960))
             } else {
                 decodeExactAspectImage(context, item.uri, maxDim)
             }
         } catch (_: Throwable) {
-            generateProceduralArt((item.id.toInt() and 0x7FFFFFFF) % curatedTitles.size, maxDim, item.aspectRatio)
+            generateProceduralArt((item.id.toInt() and 0x7FFFFFFF) % curatedTitles.size, 640, item.aspectRatio)
         }
     }
 
-    // Fast lightweight thumbnail for the 4x4 Media Picker Window
     fun decodeGridThumb(context: Context, item: MediaItem, sizePx: Int = 220): Bitmap? {
+        if (item.isAudio) {
+            return generateAudioArt(item.title, item.artist, sizePx)
+        }
         if (item.uri == null) {
             return generateProceduralArt(item.proceduralIndex.coerceAtLeast(0), sizePx, 1f)
         }
@@ -199,18 +339,18 @@ object MediaRepository {
         }
     }
 
-    fun decodeHighResImage(context: Context, item: MediaItem, maxDim: Int = 1800): Bitmap? {
+    fun decodeHighResImage(context: Context, item: MediaItem, maxDim: Int = 2048): Bitmap? {
         if (item.uri == null) {
             return generateProceduralArt(item.proceduralIndex.coerceAtLeast(0), 1024, item.aspectRatio)
         }
         return try {
             decodeExactAspectImage(context, item.uri, maxDim)
         } catch (_: Throwable) {
-            decodeWallBitmap(context, item, 768)
+            decodeWallBitmap(context, item, 1024)
         }
     }
 
-    private fun decodeVideoPoster(context: Context, uri: android.net.Uri, maxDim: Int): Bitmap? {
+    private fun decodeVideoPoster(context: Context, uri: Uri, maxDim: Int): Bitmap? {
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(context, uri)
@@ -230,7 +370,7 @@ object MediaRepository {
         }
     }
 
-    private fun decodeExactAspectImage(context: Context, uri: android.net.Uri, maxDim: Int): Bitmap? {
+    private fun decodeExactAspectImage(context: Context, uri: Uri, maxDim: Int): Bitmap? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
                 val src = ImageDecoder.createSource(context.contentResolver, uri)
@@ -248,13 +388,12 @@ object MediaRepository {
                     }
                 }
             } catch (_: Throwable) {
-                // Fall through to BitmapFactory
             }
         }
         return decodeSampledImageLegacy(context, uri, maxDim)
     }
 
-    private fun decodeSampledImageLegacy(context: Context, uri: android.net.Uri, maxDim: Int): Bitmap? {
+    private fun decodeSampledImageLegacy(context: Context, uri: Uri, maxDim: Int): Bitmap? {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use {
             BitmapFactory.decodeStream(it, null, opts)
@@ -287,6 +426,39 @@ object MediaRepository {
         val scaled = Bitmap.createScaledBitmap(src, nw, nh, true)
         if (scaled !== src) src.recycle()
         return scaled
+    }
+
+    fun generateAudioArt(title: String, artist: String, size: Int): Bitmap {
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(0f, 0f, size.toFloat(), size.toFloat(), 0xFF140B29.toInt(), 0xFF0A1D36.toInt(), Shader.TileMode.CLAMP)
+        }
+        c.drawRect(0f, 0f, size.toFloat(), size.toFloat(), bg)
+
+        val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF00E5FF.toInt()
+            style = Paint.Style.STROKE
+            strokeWidth = max(3f, size * 0.03f)
+        }
+        c.drawCircle(size * 0.5f, size * 0.44f, size * 0.25f, ring)
+
+        val note = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFFF4FD8.toInt()
+            textSize = size * 0.26f
+            textAlign = Paint.Align.CENTER
+            isFakeBoldText = true
+        }
+        c.drawText("♫", size * 0.5f, size * 0.53f, note)
+
+        val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = max(14f, size * 0.09f)
+            textAlign = Paint.Align.CENTER
+        }
+        val shortTitle = if (title.length > 14) title.take(13) + "…" else title
+        c.drawText(shortTitle, size * 0.5f, size * 0.86f, label)
+        return bmp
     }
 
     fun generateProceduralArt(seed: Int, maxDim: Int, aspect: Float): Bitmap {

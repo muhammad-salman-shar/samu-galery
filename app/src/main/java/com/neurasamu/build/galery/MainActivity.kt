@@ -6,9 +6,12 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.audiofx.LoudnessEnhancer
 import android.opengl.GLSurfaceView
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.TextUtils
 import android.util.LruCache
 import android.util.TypedValue
@@ -24,6 +27,7 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -54,6 +58,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var roomSubText: TextView
     private lateinit var fpsBtn: TextView
     private lateinit var dayBtn: TextView
+    private lateinit var createRoomBtn: TextView
     private lateinit var windowBtn: TextView
     private lateinit var hideHudBtn: TextView
     private lateinit var permBtn: TextView
@@ -61,17 +66,33 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabLobby: TextView
     private lateinit var tabPhotos: TextView
     private lateinit var tabVideos: TextView
+    private lateinit var tabAudio: TextView
 
     private lateinit var crosshairRing: View
     private lateinit var actionPill: TextView
 
-    // Cinema media + volume deck
+    // Cinema media + timeline + volume + fullscreen deck
     private lateinit var cinemaControls: LinearLayout
     private lateinit var cinemaTitleText: TextView
+    private lateinit var cinemaTimeText: TextView
+    private lateinit var cinemaTimelineSeek: SeekBar
     private lateinit var cinemaPlayBtn: TextView
-    private lateinit var muteBtn: TextView
-    private lateinit var volumeSeek: SeekBar
-    private lateinit var volumePctText: TextView
+    private lateinit var cinemaMuteBtn: TextView
+    private lateinit var cinemaVolSeek: SeekBar
+    private lateinit var cinemaVolPct: TextView
+    private var cinemaUserSeeking = false
+
+    // Music Hub DJ deck + timeline + volume + Sound Boost
+    private lateinit var musicControls: LinearLayout
+    private lateinit var musicTitleText: TextView
+    private lateinit var musicTimeText: TextView
+    private lateinit var musicTimelineSeek: SeekBar
+    private lateinit var musicPlayBtn: TextView
+    private lateinit var musicMuteBtn: TextView
+    private lateinit var musicBoostBtn: TextView
+    private lateinit var musicVolSeek: SeekBar
+    private lateinit var musicVolPct: TextView
+    private var musicUserSeeking = false
 
     // Compact 4x4 Media Picker Window
     private lateinit var mediaWindowPanel: LinearLayout
@@ -80,7 +101,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var mediaWindowScroll: ScrollView
     private var mediaWindowOpen = false
     private var mediaWindowRenderedCount = 0
-    private val thumbCache = object : LruCache<Long, Bitmap>(80) {}
+    private val thumbCache = object : LruCache<Long, Bitmap>(96) {}
+
+    // Full-Screen Overlays
+    private lateinit var fullscreenVideoOverlay: FullscreenVideoOverlay
+    private lateinit var customRoomOverlay: CustomRoomManagerOverlay
+    private var isFullscreenVideo = false
+    private var currentVideoW = 1920
+    private var currentVideoH = 1080
 
     // High-res Photo Lightbox
     private lateinit var lightboxOverlay: FrameLayout
@@ -90,17 +118,28 @@ class MainActivity : AppCompatActivity() {
     private var lightboxIndex = -1
     private var lightboxBitmap: Bitmap? = null
 
-    // Media & Player state
+    // Media & Players
     private var photos: List<MediaItem> = MediaRepository.createProceduralGallery()
     private var videos: List<MediaItem> = emptyList()
+    private var audios: List<MediaItem> = emptyList()
+    private var activeCustomFolder: CustomRoomFolder? = null
     private var currentVideoIndex = 0
-    private var exoPlayer: ExoPlayer? = null
-    private var videoSurface: Surface? = null
+    private var currentAudioIndex = 0
 
-    // Spatial sound + user volume
-    private var userVolume = 0.85f
-    private var isMuted = false
-    private var spatialAudioFactor = 0.25f
+    private var cinemaPlayer: ExoPlayer? = null
+    private var musicPlayer: ExoPlayer? = null
+    private var musicEnhancer: LoudnessEnhancer? = null
+    private var glVideoSurface: Surface? = null
+
+    // Spatial sound + user volume + DJ Sound Boost
+    private var cinemaUserVol = 0.85f
+    private var cinemaMuted = false
+    private var cinemaSpatial = 0.25f
+
+    private var musicUserVol = 0.85f
+    private var musicMuted = false
+    private var musicSpatial = 0.25f
+    private var musicBoostLevel = 0 // 0=OFF, 1=+35%, 2=+70%, 3=MAX(+100%)
 
     // UI & Engine state
     private var isDayMode = false
@@ -114,12 +153,19 @@ class MainActivity : AppCompatActivity() {
     private var joyPointerId = MotionEvent.INVALID_POINTER_ID
     private var joyOriginX = 0f
     private var joyOriginY = 0f
-
     private var lookPointerId = MotionEvent.INVALID_POINTER_ID
     private var lastTouchX = 0f
     private var lastTouchY = 0f
     private var touchMoved = 0f
     private var touchDownTime = 0L
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val progressTicker = object : Runnable {
+        override fun run() {
+            syncTimelinesAndVisualEnergy()
+            uiHandler.postDelayed(this, 250L)
+        }
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -156,11 +202,15 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread { onRoomEntered(room) }
             },
             onCinemaAudioFactor = { factor ->
-                spatialAudioFactor = factor
-                runOnUiThread { applyEffectiveVolume() }
+                cinemaSpatial = factor
+                runOnUiThread { applyCinemaVolume() }
+            },
+            onMusicAudioFactor = { factor ->
+                musicSpatial = factor
+                runOnUiThread { applyMusicVolume() }
             },
             onVideoSurfaceReady = { surface ->
-                runOnUiThread { attachVideoSurface(surface) }
+                runOnUiThread { attachGlVideoSurface(surface) }
             }
         )
         renderer.setFpsTarget(fpsTarget, deviceRefreshRate)
@@ -180,13 +230,76 @@ class MainActivity : AppCompatActivity() {
         buildHud(root)
         buildMediaWindow(root)
 
-        // 3. High-Res Lightbox Overlay
+        // 3. High-Res Photo Lightbox
         buildLightbox(root)
 
+        // 4. Full-Screen Create Room Folder Manager
+        customRoomOverlay = CustomRoomManagerOverlay(
+            context = this,
+            scope = lifecycleScope,
+            thumbCache = thumbCache,
+            getAllPhotos = { photos },
+            getAllVideos = { videos },
+            onEnterCustomRoom = { folder ->
+                activeCustomFolder = folder
+                glView.queueEvent { renderer.openCustomRoom(folder.items.toList()) }
+                Toast.makeText(this, "Entered Room: ${folder.name}", Toast.LENGTH_SHORT).show()
+            },
+            onRoomsSaved = {}
+        )
+        customRoomOverlay.setFolders(MediaRepository.loadCustomRooms(this))
+        root.addView(
+            customRoomOverlay,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+
+        // 5. Full-Screen Pro Video Player Overlay
+        fullscreenVideoOverlay = FullscreenVideoOverlay(
+            activity = this,
+            onAttachSurface = { fsSurface ->
+                cinemaPlayer?.setVideoSurface(fsSurface)
+            },
+            onExitFullscreen = {
+                isFullscreenVideo = false
+                glVideoSurface?.let { cinemaPlayer?.setVideoSurface(it) }
+                applyCinemaVolume()
+            },
+            onTogglePlayPause = { toggleCinemaPlayback() },
+            onSeekDelta = { deltaMs -> seekCinemaBy(deltaMs) },
+            onSeekTo = { posMs -> cinemaPlayer?.seekTo(posMs.coerceAtLeast(0L)) },
+            onSwitchVideo = { d -> switchCinemaVideo(d) },
+            onSpeedChanged = { spd -> cinemaPlayer?.setPlaybackSpeed(spd) },
+            getCurrentPosMs = { cinemaPlayer?.currentPosition ?: 0L },
+            getDurationMs = { cinemaPlayer?.duration?.coerceAtLeast(0L) ?: 0L },
+            isVideoPlaying = { cinemaPlayer?.isPlaying == true }
+        )
+        root.addView(
+            fullscreenVideoOverlay,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+
         setContentView(root)
-        initExoPlayer()
+        setupBackNavigation()
+        initPlayers()
         updateRoomTabs(RoomType.LOBBY)
         requestOrLoadMedia()
+    }
+
+    private fun setupBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    isFullscreenVideo -> fullscreenVideoOverlay.close()
+                    lightboxOverlay.visibility == View.VISIBLE -> closeLightbox()
+                    customRoomOverlay.visibility == View.VISIBLE -> customRoomOverlay.handleBackNavigation()
+                    mediaWindowOpen -> closeMediaWindow()
+                    else -> {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            }
+        })
     }
 
     private fun setupImmersiveWindow() {
@@ -211,11 +324,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Invisible Adaptive Left-Side Joystick + Right-Side 360 Look (true multi-touch!)
+    // Invisible Adaptive Left-Side Joystick + Right-Side 360 Look
     private fun setupMultiTouchControls(view: View) {
         val joyMaxRadius = dp(58).toFloat()
         view.setOnTouchListener { v, event ->
-            if (lightboxOverlay.visibility == View.VISIBLE) return@setOnTouchListener false
+            if (isFullscreenVideo || lightboxOverlay.visibility == View.VISIBLE || customRoomOverlay.visibility == View.VISIBLE) {
+                return@setOnTouchListener false
+            }
             if (mediaWindowOpen && event.actionMasked == MotionEvent.ACTION_DOWN) {
                 closeMediaWindow()
                 return@setOnTouchListener true
@@ -252,9 +367,7 @@ class MainActivity : AppCompatActivity() {
                             val dy = event.getY(jIdx) - joyOriginY
                             val dist = hypot(dx, dy)
                             val scale = if (dist > joyMaxRadius && dist > 1f) joyMaxRadius / dist else 1f
-                            val nx = (dx * scale) / joyMaxRadius
-                            val ny = (dy * scale) / joyMaxRadius
-                            renderer.setJoystick(nx, -ny)
+                            renderer.setJoystick((dx * scale) / joyMaxRadius, -(dy * scale) / joyMaxRadius)
                         }
                     }
                     if (lookPointerId != MotionEvent.INVALID_POINTER_ID) {
@@ -282,9 +395,7 @@ class MainActivity : AppCompatActivity() {
                     } else if (pid == lookPointerId) {
                         lookPointerId = MotionEvent.INVALID_POINTER_ID
                         val dt = System.currentTimeMillis() - touchDownTime
-                        if (touchMoved < dp(12) && dt < 280L) {
-                            handleTargetAction()
-                        }
+                        if (touchMoved < dp(12) && dt < 280L) handleTargetAction()
                     }
                     true
                 }
@@ -297,9 +408,7 @@ class MainActivity : AppCompatActivity() {
                     renderer.setJoystick(0f, 0f)
                     if (!isCancel && wasLook) {
                         val dt = System.currentTimeMillis() - touchDownTime
-                        if (touchMoved < dp(12) && dt < 280L) {
-                            handleTargetAction()
-                        }
+                        if (touchMoved < dp(12) && dt < 280L) handleTargetAction()
                     }
                     true
                 }
@@ -312,30 +421,27 @@ class MainActivity : AppCompatActivity() {
     private fun buildHud(root: FrameLayout) {
         topHudWrapper = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(6))
+            setPadding(dp(10), dp(10), dp(10), dp(4))
         }
 
-        // Row 1: Top Glass Bar
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = makePillBg(0xB811131C.toInt(), 0x55D8AB5C.toInt(), dp(16).toFloat())
-            setPadding(dp(14), dp(7), dp(8), dp(7))
+            background = makePillBg(0xB811131C.toInt(), 0x55D8AB5C.toInt(), dp(15).toFloat())
+            setPadding(dp(12), dp(6), dp(8), dp(6))
         }
 
-        val titleCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         roomTitleText = TextView(this).apply {
             text = "SaMu Gallery"
             setTextColor(Color.parseColor("#F4EFE4"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
         }
         roomSubText = TextView(this).apply {
             text = RoomType.LOBBY.title
             setTextColor(Color.parseColor("#D8AB5C"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
         }
         titleCol.addView(roomTitleText)
         titleCol.addView(roomSubText)
@@ -345,25 +451,17 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
             setOnClickListener { requestMediaPermissions() }
         }
-        topBar.addView(permBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply {
-            marginEnd = dp(5)
-        })
+        topBar.addView(permBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply { marginEnd = dp(4) })
 
         fpsBtn = makeChipButton("60 FPS", 0x991E2130.toInt(), Color.parseColor("#F0C987")).apply {
             setOnClickListener {
                 fpsTarget = fpsTarget.next()
                 renderer.setFpsTarget(fpsTarget, deviceRefreshRate)
                 updateFpsLabel()
-                Toast.makeText(
-                    this@MainActivity,
-                    "FPS Target: ${fpsTarget.label} (Max ${deviceRefreshRate}Hz)",
-                    Toast.LENGTH_SHORT
-                ).show()
+                Toast.makeText(this@MainActivity, "FPS Target: ${fpsTarget.label} (Max ${deviceRefreshRate}Hz)", Toast.LENGTH_SHORT).show()
             }
         }
-        topBar.addView(fpsBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply {
-            marginEnd = dp(5)
-        })
+        topBar.addView(fpsBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply { marginEnd = dp(4) })
 
         dayBtn = makeChipButton("Night", 0x991E2130.toInt(), Color.parseColor("#F4EFE4")).apply {
             setOnClickListener {
@@ -372,33 +470,36 @@ class MainActivity : AppCompatActivity() {
                 text = if (isDayMode) "Day" else "Night"
             }
         }
-        topBar.addView(dayBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply {
-            marginEnd = dp(5)
-        })
+        topBar.addView(dayBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply { marginEnd = dp(4) })
 
-        // Top-right Window button (shown in Photos Gallery & Cinema Room)
+        createRoomBtn = makeChipButton("+ Room", 0xAA26324A.toInt(), Color.parseColor("#7FE7FF")).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setOnClickListener {
+                closeMediaWindow()
+                customRoomOverlay.open()
+            }
+        }
+        topBar.addView(createRoomBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply { marginEnd = dp(4) })
+
         windowBtn = makeChipButton("Window", 0xE6D8AB5C.toInt(), Color.parseColor("#181208")).apply {
             typeface = Typeface.DEFAULT_BOLD
             visibility = View.GONE
             setOnClickListener { toggleMediaWindow() }
         }
-        topBar.addView(windowBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply {
-            marginEnd = dp(5)
-        })
+        topBar.addView(windowBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply { marginEnd = dp(4) })
 
-        // Hide UI button for completely clean screen
         hideHudBtn = makeChipButton("Hide", 0x991E2130.toInt(), Color.parseColor("#CFC8BA")).apply {
             setOnClickListener { setHudVisible(false) }
         }
-        topBar.addView(hideHudBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)))
+        topBar.addView(hideHudBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)))
 
         topHudWrapper.addView(topBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        // Row 2: Quick Room Teleport Dock
+        // Quick Room Teleport Dock
         val dock = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(0, dp(7), 0, 0)
+            setPadding(0, dp(6), 0, 0)
         }
         tabLobby = makeChipButton("Lobby", 0x9911131C.toInt(), Color.WHITE).apply {
             setOnClickListener { glView.queueEvent { renderer.teleportToRoom(RoomType.LOBBY) } }
@@ -409,10 +510,12 @@ class MainActivity : AppCompatActivity() {
         tabVideos = makeChipButton("Cinema Room", 0x9911131C.toInt(), Color.WHITE).apply {
             setOnClickListener { glView.queueEvent { renderer.teleportToRoom(RoomType.VIDEOS) } }
         }
-        for (tab in listOf(tabLobby, tabPhotos, tabVideos)) {
-            dock.addView(tab, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply {
-                marginStart = dp(4)
-                marginEnd = dp(4)
+        tabAudio = makeChipButton("Music Hub", 0x9911131C.toInt(), Color.WHITE).apply {
+            setOnClickListener { glView.queueEvent { renderer.teleportToRoom(RoomType.AUDIO) } }
+        }
+        for (tab in listOf(tabLobby, tabPhotos, tabVideos, tabAudio)) {
+            dock.addView(tab, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply {
+                marginStart = dp(3); marginEnd = dp(3)
             })
         }
         topHudWrapper.addView(dock, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -422,7 +525,6 @@ class MainActivity : AppCompatActivity() {
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP)
         )
 
-        // Subtle tiny Show UI pill when HUD is hidden
         hudRestoreBtn = makeChipButton("UI", 0x6611131C.toInt(), Color.parseColor("#E8D6B3")).apply {
             visibility = View.GONE
             setOnClickListener { setHudVisible(true) }
@@ -430,12 +532,10 @@ class MainActivity : AppCompatActivity() {
         root.addView(
             hudRestoreBtn,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28), Gravity.TOP or Gravity.END).apply {
-                topMargin = dp(12)
-                marginEnd = dp(12)
+                topMargin = dp(12); marginEnd = dp(12)
             }
         )
 
-        // Minimal Center Crosshair Dot/Ring
         crosshairRing = View(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
@@ -443,33 +543,37 @@ class MainActivity : AppCompatActivity() {
                 setStroke(dp(1), Color.argb(145, 240, 201, 135))
             }
         }
-        root.addView(
-            crosshairRing,
-            FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER)
-        )
+        root.addView(crosshairRing, FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER))
 
-        // Bottom-center Contextual Action Pill (Open/Close Gate, Sit/Stand Sofa, Inspect Photo, Play/Pause)
         actionPill = makeChipButton("Open Gate", 0xE8D8AB5C.toInt(), Color.parseColor("#181208")).apply {
             visibility = View.GONE
-            setPadding(dp(20), 0, dp(20), 0)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(dp(18), 0, dp(18), 0)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.DEFAULT_BOLD
             setOnClickListener { handleTargetAction() }
         }
         root.addView(
             actionPill,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-                bottomMargin = dp(20)
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                bottomMargin = dp(18)
             }
         )
 
-        // Bottom-right Cinema Controls + Volume Deck
+        buildCinemaDeck(root)
+        buildMusicDeck(root)
+    }
+
+    private fun buildCinemaDeck(root: FrameLayout) {
         cinemaControls = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.END
             visibility = View.GONE
-            background = makePillBg(0xC811131C.toInt(), 0x669D6BFF.toInt(), dp(14).toFloat())
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = makePillBg(0xCE11131C.toInt(), 0x669D6BFF.toInt(), dp(14).toFloat())
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+        }
+
+        val headRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
         cinemaTitleText = TextView(this).apply {
             text = "No videos found"
@@ -477,81 +581,223 @@ class MainActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(210)
         }
-        cinemaControls.addView(cinemaTitleText)
+        cinemaTimeText = TextView(this).apply {
+            text = "0:00 / 0:00"
+            setTextColor(Color.parseColor("#BFA4FF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setPadding(dp(8), 0, 0, 0)
+        }
+        headRow.addView(cinemaTitleText, LinearLayout.LayoutParams(dp(160), ViewGroup.LayoutParams.WRAP_CONTENT))
+        headRow.addView(cinemaTimeText)
+        cinemaControls.addView(headRow)
 
-        // Playback Row
+        cinemaTimelineSeek = SeekBar(this).apply {
+            max = 1000
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        val dur = cinemaPlayer?.duration ?: 0L
+                        if (dur > 0L) cinemaTimeText.text = "${formatDuration((dur * progress) / 1000L)} / ${formatDuration(dur)}"
+                    }
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) { cinemaUserSeeking = true }
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    cinemaUserSeeking = false
+                    val dur = cinemaPlayer?.duration ?: 0L
+                    if (dur > 0L) cinemaPlayer?.seekTo((dur * (sb?.progress ?: 0)) / 1000L)
+                }
+            })
+        }
+        cinemaControls.addView(cinemaTimelineSeek, LinearLayout.LayoutParams(dp(248), dp(22)))
+
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(6), 0, dp(5))
+            setPadding(0, dp(3), 0, dp(4))
         }
-        val prevBtn = makeChipButton("Prev", 0xAA262238.toInt(), Color.WHITE).apply {
-            setOnClickListener { switchCinemaVideo(-1) }
-        }
+        val prevBtn = makeChipButton("Prev", 0xAA262238.toInt(), Color.WHITE).apply { setOnClickListener { switchCinemaVideo(-1) } }
+        val b10Btn = makeChipButton("-10s", 0xAA262238.toInt(), Color.WHITE).apply { setOnClickListener { seekCinemaBy(-10_000L) } }
         cinemaPlayBtn = makeChipButton("Play", 0xFF9D6BFF.toInt(), Color.parseColor("#0D0916")).apply {
             typeface = Typeface.DEFAULT_BOLD
             setOnClickListener { toggleCinemaPlayback() }
         }
-        val nextBtn = makeChipButton("Next", 0xAA262238.toInt(), Color.WHITE).apply {
-            setOnClickListener { switchCinemaVideo(1) }
+        val f10Btn = makeChipButton("+10s", 0xAA262238.toInt(), Color.WHITE).apply { setOnClickListener { seekCinemaBy(10_000L) } }
+        val nextBtn = makeChipButton("Next", 0xAA262238.toInt(), Color.WHITE).apply { setOnClickListener { switchCinemaVideo(1) } }
+        val fullBtn = makeChipButton("Full", 0xFFD8AB5C.toInt(), Color.parseColor("#181208")).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setOnClickListener { enterFullscreenVideo() }
         }
-        muteBtn = makeChipButton("Vol", 0xAA262238.toInt(), Color.parseColor("#F0C987")).apply {
-            setOnClickListener {
-                isMuted = !isMuted
-                text = if (isMuted) "Muted" else "Vol"
-                applyEffectiveVolume()
-            }
+        for (b in listOf(prevBtn, b10Btn, cinemaPlayBtn, f10Btn, nextBtn, fullBtn)) {
+            btnRow.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(27)).apply { marginEnd = dp(3) })
         }
-        btnRow.addView(prevBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply { marginEnd = dp(4) })
-        btnRow.addView(cinemaPlayBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply { marginEnd = dp(4) })
-        btnRow.addView(nextBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply { marginEnd = dp(4) })
-        btnRow.addView(muteBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)))
         cinemaControls.addView(btnRow)
 
-        // Volume Slider Row
         val volRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        volumeSeek = SeekBar(this).apply {
+        cinemaMuteBtn = makeChipButton("Vol", 0xAA262238.toInt(), Color.parseColor("#F0C987")).apply {
+            setOnClickListener {
+                cinemaMuted = !cinemaMuted
+                text = if (cinemaMuted) "Mute" else "Vol"
+                applyCinemaVolume()
+            }
+        }
+        cinemaVolSeek = SeekBar(this).apply {
             max = 100
-            progress = (userVolume * 100).toInt()
+            progress = (cinemaUserVol * 100).toInt()
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    userVolume = progress / 100f
-                    if (progress > 0 && isMuted) {
-                        isMuted = false
-                        muteBtn.text = "Vol"
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    cinemaUserVol = p / 100f
+                    if (p > 0 && cinemaMuted) {
+                        cinemaMuted = false
+                        cinemaMuteBtn.text = "Vol"
                     }
-                    volumePctText.text = "$progress%"
-                    applyEffectiveVolume()
+                    cinemaVolPct.text = "$p%"
+                    applyCinemaVolume()
                 }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
-        volumePctText = TextView(this).apply {
-            text = "${(userVolume * 100).toInt()}%"
+        cinemaVolPct = TextView(this).apply {
+            text = "${(cinemaUserVol * 100).toInt()}%"
             setTextColor(Color.parseColor("#D8AB5C"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             gravity = Gravity.END
         }
-        volRow.addView(volumeSeek, LinearLayout.LayoutParams(dp(150), ViewGroup.LayoutParams.WRAP_CONTENT))
-        volRow.addView(volumePctText, LinearLayout.LayoutParams(dp(36), ViewGroup.LayoutParams.WRAP_CONTENT))
+        volRow.addView(cinemaMuteBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(25)).apply { marginEnd = dp(4) })
+        volRow.addView(cinemaVolSeek, LinearLayout.LayoutParams(dp(155), ViewGroup.LayoutParams.WRAP_CONTENT))
+        volRow.addView(cinemaVolPct, LinearLayout.LayoutParams(dp(36), ViewGroup.LayoutParams.WRAP_CONTENT))
         cinemaControls.addView(volRow)
 
         root.addView(
             cinemaControls,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
-                marginEnd = dp(14)
-                bottomMargin = dp(16)
+                marginEnd = dp(12); bottomMargin = dp(12)
             }
         )
     }
 
-    // Compact 4x4 Floating Media Picker Window (Photos Jump & Cinema Video Picker)
+    private fun buildMusicDeck(root: FrameLayout) {
+        musicControls = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = makePillBg(0xCE0D1422.toInt(), 0x7700E5FF.toInt(), dp(14).toFloat())
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+        }
+
+        val headRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        musicTitleText = TextView(this).apply {
+            text = "No songs found"
+            setTextColor(Color.parseColor("#F4EFE4"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        musicTimeText = TextView(this).apply {
+            text = "0:00 / 0:00"
+            setTextColor(Color.parseColor("#6CEEFF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setPadding(dp(8), 0, 0, 0)
+        }
+        headRow.addView(musicTitleText, LinearLayout.LayoutParams(dp(160), ViewGroup.LayoutParams.WRAP_CONTENT))
+        headRow.addView(musicTimeText)
+        musicControls.addView(headRow)
+
+        musicTimelineSeek = SeekBar(this).apply {
+            max = 1000
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        val dur = musicPlayer?.duration ?: 0L
+                        if (dur > 0L) musicTimeText.text = "${formatDuration((dur * progress) / 1000L)} / ${formatDuration(dur)}"
+                    }
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) { musicUserSeeking = true }
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    musicUserSeeking = false
+                    val dur = musicPlayer?.duration ?: 0L
+                    if (dur > 0L) musicPlayer?.seekTo((dur * (sb?.progress ?: 0)) / 1000L)
+                }
+            })
+        }
+        musicControls.addView(musicTimelineSeek, LinearLayout.LayoutParams(dp(248), dp(22)))
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(3), 0, dp(4))
+        }
+        val prevBtn = makeChipButton("Prev", 0xAA1A263A.toInt(), Color.WHITE).apply { setOnClickListener { switchMusicTrack(-1) } }
+        val b10Btn = makeChipButton("-10s", 0xAA1A263A.toInt(), Color.WHITE).apply { setOnClickListener { seekMusicBy(-10_000L) } }
+        musicPlayBtn = makeChipButton("Play", 0xFF00E5FF.toInt(), Color.parseColor("#08141E")).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setOnClickListener { toggleMusicPlayback() }
+        }
+        val f10Btn = makeChipButton("+10s", 0xAA1A263A.toInt(), Color.WHITE).apply { setOnClickListener { seekMusicBy(10_000L) } }
+        val nextBtn = makeChipButton("Next", 0xAA1A263A.toInt(), Color.WHITE).apply { setOnClickListener { switchMusicTrack(1) } }
+        musicBoostBtn = makeChipButton("Boost: 0", 0xAA3A1C36.toInt(), Color.parseColor("#FF7AE6")).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setOnClickListener { cycleMusicBoost() }
+        }
+        for (b in listOf(prevBtn, b10Btn, musicPlayBtn, f10Btn, nextBtn, musicBoostBtn)) {
+            btnRow.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(27)).apply { marginEnd = dp(3) })
+        }
+        musicControls.addView(btnRow)
+
+        val volRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        musicMuteBtn = makeChipButton("Vol", 0xAA1A263A.toInt(), Color.parseColor("#6CEEFF")).apply {
+            setOnClickListener {
+                musicMuted = !musicMuted
+                text = if (musicMuted) "Mute" else "Vol"
+                applyMusicVolume()
+            }
+        }
+        musicVolSeek = SeekBar(this).apply {
+            max = 100
+            progress = (musicUserVol * 100).toInt()
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    musicUserVol = p / 100f
+                    if (p > 0 && musicMuted) {
+                        musicMuted = false
+                        musicMuteBtn.text = "Vol"
+                    }
+                    musicVolPct.text = "$p%"
+                    applyMusicVolume()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        musicVolPct = TextView(this).apply {
+            text = "${(musicUserVol * 100).toInt()}%"
+            setTextColor(Color.parseColor("#6CEEFF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            gravity = Gravity.END
+        }
+        volRow.addView(musicMuteBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(25)).apply { marginEnd = dp(4) })
+        volRow.addView(musicVolSeek, LinearLayout.LayoutParams(dp(155), ViewGroup.LayoutParams.WRAP_CONTENT))
+        volRow.addView(musicVolPct, LinearLayout.LayoutParams(dp(36), ViewGroup.LayoutParams.WRAP_CONTENT))
+        musicControls.addView(volRow)
+
+        root.addView(
+            musicControls,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
+                marginEnd = dp(12); bottomMargin = dp(12)
+            }
+        )
+    }
+
+    // Compact 4x4 Floating Media Picker Window (Photos / Custom Jump, Cinema Video Picker, Music Picker)
     private fun buildMediaWindow(root: FrameLayout) {
         val screenW = resources.displayMetrics.widthPixels
         val screenH = resources.displayMetrics.heightPixels
@@ -585,58 +831,51 @@ class MainActivity : AppCompatActivity() {
         header.addView(closeWinBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)))
         mediaWindowPanel.addView(header)
 
-        mediaWindowScroll = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = true
-        }
-        mediaWindowRows = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        mediaWindowScroll = ScrollView(this).apply { isVerticalScrollBarEnabled = true }
+        mediaWindowRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         mediaWindowScroll.addView(
             mediaWindowRows,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
-        mediaWindowPanel.addView(
-            mediaWindowScroll,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        )
+        mediaWindowPanel.addView(mediaWindowScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         root.addView(
             mediaWindowPanel,
             FrameLayout.LayoutParams(panelW, panelH, Gravity.TOP or Gravity.END).apply {
-                topMargin = dp(60)
-                marginEnd = dp(12)
+                topMargin = dp(58); marginEnd = dp(12)
             }
         )
     }
 
     private fun toggleMediaWindow() {
-        if (mediaWindowOpen) {
-            closeMediaWindow()
-        } else {
-            openMediaWindow()
-        }
+        if (mediaWindowOpen) closeMediaWindow() else openMediaWindow()
     }
 
     private fun openMediaWindow() {
         val room = renderer.currentRoom
-        if (room != RoomType.PHOTOS && room != RoomType.VIDEOS) return
+        if (room == RoomType.LOBBY) return
         mediaWindowOpen = true
         mediaWindowPanel.visibility = View.VISIBLE
         mediaWindowRenderedCount = 0
         mediaWindowRows.removeAllViews()
         mediaWindowScroll.scrollTo(0, 0)
 
-        val isVideos = room == RoomType.VIDEOS
-        val items = if (isVideos) videos else photos
-        mediaWindowTitle.text = if (isVideos) {
-            "Cinema Picker (${items.size})"
-        } else {
-            "Photos Jump (${items.size})"
+        val items = when (room) {
+            RoomType.VIDEOS -> videos
+            RoomType.AUDIO -> audios
+            RoomType.CUSTOM -> renderer.getActiveGalleryList()
+            else -> photos
+        }
+        mediaWindowTitle.text = when (room) {
+            RoomType.VIDEOS -> "Cinema Picker (${items.size})"
+            RoomType.AUDIO -> "Music Picker (${items.size})"
+            RoomType.CUSTOM -> "${activeCustomFolder?.name ?: "Custom"} (${items.size})"
+            else -> "Photos Jump (${items.size})"
         }
 
         if (items.isEmpty()) {
             val empty = TextView(this).apply {
-                text = if (isVideos) "No videos found on device" else "No photos found"
+                text = "No files found in this wing"
                 setTextColor(Color.parseColor("#B8B0A0"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 gravity = Gravity.CENTER
@@ -646,15 +885,14 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        appendMediaWindowBatch(items, isVideos, batchSize = 32)
+        appendMediaWindowBatch(items, room, batchSize = 32)
     }
 
-    private fun appendMediaWindowBatch(items: List<MediaItem>, isVideos: Boolean, batchSize: Int) {
+    private fun appendMediaWindowBatch(items: List<MediaItem>, room: RoomType, batchSize: Int) {
         val start = mediaWindowRenderedCount
         val end = min(items.size, start + batchSize)
         if (start >= end) return
 
-        // Remove previous "Load More" button if present
         val lastIdx = mediaWindowRows.childCount - 1
         if (lastIdx >= 0 && mediaWindowRows.getChildAt(lastIdx).tag == "LOAD_MORE") {
             mediaWindowRows.removeViewAt(lastIdx)
@@ -674,13 +912,12 @@ class MainActivity : AppCompatActivity() {
                 val itemIdx = i + c
                 if (itemIdx < end) {
                     val item = items[itemIdx]
-                    val tile = createPickerTile(item, itemIdx, isVideos, cellSize)
+                    val tile = createPickerTile(item, itemIdx, room, cellSize)
                     row.addView(tile, LinearLayout.LayoutParams(0, cellSize, 1f).apply {
                         if (c < cols - 1) marginEnd = dp(6)
                     })
                 } else {
-                    val spacer = View(this)
-                    row.addView(spacer, LinearLayout.LayoutParams(0, cellSize, 1f).apply {
+                    row.addView(View(this), LinearLayout.LayoutParams(0, cellSize, 1f).apply {
                         if (c < cols - 1) marginEnd = dp(6)
                     })
                 }
@@ -697,23 +934,22 @@ class MainActivity : AppCompatActivity() {
                 Color.parseColor("#F0C987")
             ).apply {
                 tag = "LOAD_MORE"
-                setOnClickListener { appendMediaWindowBatch(items, isVideos, batchSize = 32) }
+                setOnClickListener { appendMediaWindowBatch(items, room, batchSize = 32) }
             }
             mediaWindowRows.addView(
                 moreBtn,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34)).apply {
-                    topMargin = dp(4)
-                }
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34)).apply { topMargin = dp(4) }
             )
         }
     }
 
-    private fun createPickerTile(item: MediaItem, index: Int, isVideo: Boolean, cellSize: Int): FrameLayout {
-        val isActive = isVideo && index == currentVideoIndex
+    private fun createPickerTile(item: MediaItem, index: Int, room: RoomType, cellSize: Int): FrameLayout {
+        val isActive = (room == RoomType.VIDEOS && index == currentVideoIndex) ||
+            (room == RoomType.AUDIO && index == currentAudioIndex)
         val frame = FrameLayout(this).apply {
             background = makePillBg(
                 0xFF1A1C28.toInt(),
-                if (isActive) 0xFF9D6BFF.toInt() else 0x55D8AB5C.toInt(),
+                if (isActive) 0xFF00E5FF.toInt() else 0x55D8AB5C.toInt(),
                 dp(8).toFloat()
             )
             setPadding(dp(2), dp(2), dp(2), dp(2))
@@ -721,25 +957,32 @@ class MainActivity : AppCompatActivity() {
             isFocusable = true
             setOnClickListener {
                 closeMediaWindow()
-                if (isVideo) {
-                    currentVideoIndex = index
-                    prepareCinemaVideo(autoPlay = true)
-                    Toast.makeText(this@MainActivity, "Playing: ${item.title}", Toast.LENGTH_SHORT).show()
-                } else {
-                    glView.queueEvent { renderer.teleportToPhoto(index) }
-                    Toast.makeText(this@MainActivity, "Jumped to #${index + 1}: ${item.title}", Toast.LENGTH_SHORT).show()
+                when (room) {
+                    RoomType.VIDEOS -> {
+                        currentVideoIndex = index
+                        prepareCinemaVideo(autoPlay = true)
+                        Toast.makeText(this@MainActivity, "Playing: ${item.title}", Toast.LENGTH_SHORT).show()
+                    }
+                    RoomType.AUDIO -> {
+                        currentAudioIndex = index
+                        prepareMusicTrack(autoPlay = true)
+                        Toast.makeText(this@MainActivity, "♫ ${item.title}", Toast.LENGTH_SHORT).show()
+                    }
+                    else -> {
+                        glView.queueEvent { renderer.teleportToPhoto(index) }
+                        Toast.makeText(this@MainActivity, "Jumped to #${index + 1}: ${item.title}", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
 
-        val img = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-        }
+        val img = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
         frame.addView(img, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        // Index / duration subtle badge at bottom
         val badge = TextView(this).apply {
-            text = if (isVideo && item.durationMs > 0L) formatDuration(item.durationMs) else "#${index + 1}"
+            text = if ((room == RoomType.VIDEOS || room == RoomType.AUDIO) && item.durationMs > 0L) {
+                formatDuration(item.durationMs)
+            } else "#${index + 1}"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             setBackgroundColor(0x9908090F.toInt())
@@ -762,9 +1005,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (bmp != null) {
                     thumbCache.put(reqId, bmp)
-                    if (img.tag == reqId && mediaWindowOpen) {
-                        img.setImageBitmap(bmp)
-                    }
+                    if (img.tag == reqId && mediaWindowOpen) img.setImageBitmap(bmp)
                 }
             }
         }
@@ -789,6 +1030,7 @@ class MainActivity : AppCompatActivity() {
         hudRestoreBtn.visibility = if (visible) View.GONE else View.VISIBLE
         crosshairRing.visibility = if (visible) View.VISIBLE else View.GONE
         cinemaControls.visibility = if (visible && renderer.currentRoom == RoomType.VIDEOS) View.VISIBLE else View.GONE
+        musicControls.visibility = if (visible && renderer.currentRoom == RoomType.AUDIO) View.VISIBLE else View.GONE
         if (!visible) closeMediaWindow()
         updateTargetHud(currentTarget)
     }
@@ -807,13 +1049,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), dp(24), dp(16), dp(24))
         }
 
-        lightboxImage = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
-        }
-        container.addView(
-            lightboxImage,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        )
+        lightboxImage = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+        container.addView(lightboxImage, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         lightboxTitle = TextView(this).apply {
             setTextColor(Color.parseColor("#F4EFE4"))
@@ -836,41 +1073,42 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(14), 0, 0)
         }
         val prevBtn = makeChipButton("Previous", 0xAA202330.toInt(), Color.WHITE).apply {
-            setOnClickListener { openLightbox((lightboxIndex - 1 + photos.size) % photos.size) }
+            setOnClickListener {
+                val list = renderer.getActiveGalleryList()
+                if (list.isNotEmpty()) openLightbox((lightboxIndex - 1 + list.size) % list.size)
+            }
         }
         val closeBtn = makeChipButton("Close", 0xFFD8AB5C.toInt(), Color.parseColor("#181208")).apply {
             typeface = Typeface.DEFAULT_BOLD
             setOnClickListener { closeLightbox() }
         }
         val nextBtn = makeChipButton("Next", 0xAA202330.toInt(), Color.WHITE).apply {
-            setOnClickListener { openLightbox((lightboxIndex + 1) % photos.size) }
+            setOnClickListener {
+                val list = renderer.getActiveGalleryList()
+                if (list.isNotEmpty()) openLightbox((lightboxIndex + 1) % list.size)
+            }
         }
         navRow.addView(prevBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)).apply { marginEnd = dp(10) })
         navRow.addView(closeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)).apply { marginEnd = dp(10) })
         navRow.addView(nextBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)))
         container.addView(navRow)
 
-        lightboxOverlay.addView(
-            container,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        )
-        root.addView(
-            lightboxOverlay,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        )
+        lightboxOverlay.addView(container, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        root.addView(lightboxOverlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
 
     private fun openLightbox(index: Int) {
-        if (photos.isEmpty() || index !in photos.indices) return
+        val list = renderer.getActiveGalleryList()
+        if (list.isEmpty() || index !in list.indices) return
         lightboxIndex = index
-        val item = photos[index]
+        val item = list[index]
         lightboxTitle.text = item.title
-        lightboxMeta.text = "${item.width} × ${item.height}  ·  ${index + 1} / ${photos.size}"
+        lightboxMeta.text = "${item.width} × ${item.height}  ·  ${index + 1} / ${list.size}"
         lightboxOverlay.visibility = View.VISIBLE
 
         lifecycleScope.launch {
             val bmp = withContext(Dispatchers.IO) {
-                MediaRepository.decodeHighResImage(this@MainActivity, item, 1800)
+                MediaRepository.decodeHighResImage(this@MainActivity, item, 2048)
             }
             if (lightboxOverlay.visibility == View.VISIBLE && lightboxIndex == index && bmp != null) {
                 val old = lightboxBitmap
@@ -896,9 +1134,11 @@ class MainActivity : AppCompatActivity() {
             TargetType.PHOTO -> openLightbox(currentTarget.index)
             TargetType.GATE_CINEMA -> glView.queueEvent { renderer.toggleCinemaGate() }
             TargetType.GATE_PHOTOS -> glView.queueEvent { renderer.togglePhotosGate() }
+            TargetType.GATE_AUDIO -> glView.queueEvent { renderer.toggleAudioGate() }
             TargetType.SOFA_SIT -> glView.queueEvent { renderer.sitOnSofa() }
             TargetType.SOFA_STAND -> glView.queueEvent { renderer.standUpFromSofa() }
             TargetType.CINEMA_SCREEN -> toggleCinemaPlayback()
+            TargetType.DJ_BOOTH -> toggleMusicPlayback()
             TargetType.NONE -> {}
         }
     }
@@ -908,16 +1148,15 @@ class MainActivity : AppCompatActivity() {
         val size = if (hasTarget) dp(24) else dp(14)
         val lp = crosshairRing.layoutParams as FrameLayout.LayoutParams
         if (lp.width != size) {
-            lp.width = size
-            lp.height = size
+            lp.width = size; lp.height = size
             crosshairRing.layoutParams = lp
         }
 
-        // Keep essential physical prompts (Open/Close Gate, Sit/Stand) usable even in Clean mode
         val showPill = hasTarget && (
             isHudVisible ||
                 target.type == TargetType.GATE_CINEMA ||
                 target.type == TargetType.GATE_PHOTOS ||
+                target.type == TargetType.GATE_AUDIO ||
                 target.type == TargetType.SOFA_SIT ||
                 target.type == TargetType.SOFA_STAND
             )
@@ -925,7 +1164,8 @@ class MainActivity : AppCompatActivity() {
         if (showPill) {
             actionPill.text = when (target.type) {
                 TargetType.PHOTO -> "Inspect: ${target.label}"
-                TargetType.CINEMA_SCREEN -> if (exoPlayer?.isPlaying == true) "Pause Video" else "Play Video"
+                TargetType.CINEMA_SCREEN -> if (cinemaPlayer?.isPlaying == true) "Pause Video" else "Play Video"
+                TargetType.DJ_BOOTH -> if (musicPlayer?.isPlaying == true) "Pause DJ Track" else "Play DJ Track"
                 else -> target.label
             }
             actionPill.visibility = View.VISIBLE
@@ -935,18 +1175,35 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onRoomEntered(room: RoomType) {
-        roomSubText.text = room.title
+        roomSubText.text = if (room == RoomType.CUSTOM) {
+            activeCustomFolder?.name ?: "Custom Room"
+        } else room.title
+
         updateRoomTabs(room)
         closeMediaWindow()
-        windowBtn.visibility = if (room == RoomType.PHOTOS || room == RoomType.VIDEOS) View.VISIBLE else View.GONE
+        windowBtn.visibility = if (room != RoomType.LOBBY) View.VISIBLE else View.GONE
         cinemaControls.visibility = if (isHudVisible && room == RoomType.VIDEOS) View.VISIBLE else View.GONE
+        musicControls.visibility = if (isHudVisible && room == RoomType.AUDIO) View.VISIBLE else View.GONE
 
-        // Auto-start cinema video on first entry; keep playing in background when walking outside so real-life spatial audio works!
-        if (room == RoomType.VIDEOS && videos.isNotEmpty()) {
-            val player = exoPlayer
-            if (player != null && player.playbackState == Player.STATE_IDLE) {
-                prepareCinemaVideo(autoPlay = true)
+        // Auto-pause Cinema Video when entering Photos, Music Hub, or Custom Room!
+        // (Keep playing smoothly with spatial audio when just stepping into Central Lobby)
+        if (room == RoomType.PHOTOS || room == RoomType.AUDIO || room == RoomType.CUSTOM) {
+            if (cinemaPlayer?.isPlaying == true) {
+                cinemaPlayer?.pause()
             }
+        }
+        // Auto-pause Music Hub when entering Cinema, Photos, or Custom Room!
+        if (room == RoomType.PHOTOS || room == RoomType.VIDEOS || room == RoomType.CUSTOM) {
+            if (musicPlayer?.isPlaying == true) {
+                musicPlayer?.pause()
+            }
+        }
+
+        if (room == RoomType.VIDEOS && videos.isNotEmpty() && cinemaPlayer?.playbackState == Player.STATE_IDLE) {
+            prepareCinemaVideo(autoPlay = true)
+        }
+        if (room == RoomType.AUDIO && audios.isNotEmpty() && musicPlayer?.playbackState == Player.STATE_IDLE) {
+            prepareMusicTrack(autoPlay = true)
         }
     }
 
@@ -960,45 +1217,137 @@ class MainActivity : AppCompatActivity() {
             view.setTextColor(if (selected) Color.parseColor("#181208") else Color.parseColor("#E6DFD2"))
         }
         styleTab(tabLobby, active == RoomType.LOBBY)
-        styleTab(tabPhotos, active == RoomType.PHOTOS)
+        styleTab(tabPhotos, active == RoomType.PHOTOS || active == RoomType.CUSTOM)
         styleTab(tabVideos, active == RoomType.VIDEOS)
+        styleTab(tabAudio, active == RoomType.AUDIO)
     }
 
     private fun updateFpsLabel() {
         fpsBtn.text = "$lastMeasuredFps FPS"
     }
 
-    private fun applyEffectiveVolume() {
-        val eff = if (isMuted) 0f else (userVolume * spatialAudioFactor).coerceIn(0f, 1f)
-        exoPlayer?.volume = eff
+    private fun applyCinemaVolume() {
+        val eff = if (cinemaMuted) 0f else if (isFullscreenVideo) cinemaUserVol else (cinemaUserVol * cinemaSpatial).coerceIn(0f, 1f)
+        cinemaPlayer?.volume = eff
+        val visual = if (cinemaPlayer?.isPlaying == true && !cinemaMuted) cinemaUserVol * 1.15f else 0f
+        renderer.setCinemaVisualEnergy(visual)
     }
 
-    private fun initExoPlayer() {
-        val player = ExoPlayer.Builder(this).build().apply {
+    private fun applyMusicVolume() {
+        val eff = if (musicMuted) 0f else (musicUserVol * musicSpatial).coerceIn(0f, 1f)
+        musicPlayer?.volume = eff
+        applyMusicSoundBoost()
+        val boostMul = 1.0f + musicBoostLevel * 0.25f
+        val visual = if (musicPlayer?.isPlaying == true && !musicMuted) musicUserVol * boostMul else 0f
+        renderer.setMusicVisualEnergy(visual)
+    }
+
+    private fun applyMusicSoundBoost() {
+        val player = musicPlayer ?: return
+        val gainMb = when (musicBoostLevel) {
+            1 -> 400
+            2 -> 800
+            3 -> 1200
+            else -> 0
+        }
+        try {
+            val sessionId = player.audioSessionId
+            if (sessionId != 0 && sessionId != -1) {
+                if (musicEnhancer == null) {
+                    musicEnhancer = LoudnessEnhancer(sessionId)
+                }
+                musicEnhancer?.setTargetGain(if (musicMuted) 0 else gainMb)
+                musicEnhancer?.enabled = (!musicMuted && gainMb > 0)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun cycleMusicBoost() {
+        musicBoostLevel = (musicBoostLevel + 1) % 4
+        musicBoostBtn.text = when (musicBoostLevel) {
+            1 -> "Boost +1"
+            2 -> "Boost +2"
+            3 -> "Boost MAX"
+            else -> "Boost: 0"
+        }
+        applyMusicVolume()
+        val label = when (musicBoostLevel) {
+            1 -> "Sound Boost: +35%"
+            2 -> "Sound Boost: +70%"
+            3 -> "Sound Boost: MAX!"
+            else -> "Sound Boost: OFF"
+        }
+        Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun initPlayers() {
+        val vPlayer = ExoPlayer.Builder(this).build().apply {
             repeatMode = Player.REPEAT_MODE_ONE
             addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     cinemaPlayBtn.text = if (isPlaying) "Pause" else "Play"
                     renderer.setVideoPlaybackActive(isPlaying, currentVideoIndex)
+                    applyCinemaVolume()
                 }
-
                 override fun onVideoSizeChanged(videoSize: VideoSize) {
                     if (videoSize.width > 0 && videoSize.height > 0) {
-                        val trueAspect = (videoSize.width.toFloat() * videoSize.pixelWidthHeightRatio) /
-                            videoSize.height.toFloat()
+                        currentVideoW = videoSize.width
+                        currentVideoH = videoSize.height
+                        val trueAspect = (videoSize.width.toFloat() * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
                         renderer.setVideoAspectRatio(trueAspect)
+                        if (isFullscreenVideo) {
+                            val t = videos.getOrNull(currentVideoIndex)?.title ?: "Video"
+                            fullscreenVideoOverlay.updateVideoInfo(t, currentVideoW, currentVideoH)
+                        }
                     }
                 }
             })
         }
-        exoPlayer = player
-        applyEffectiveVolume()
-        videoSurface?.let { player.setVideoSurface(it) }
+        cinemaPlayer = vPlayer
+        glVideoSurface?.let { vPlayer.setVideoSurface(it) }
+
+        val aPlayer = ExoPlayer.Builder(this).build().apply {
+            repeatMode = Player.REPEAT_MODE_ALL
+            addListener(object : Player.Listener {
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    musicPlayBtn.text = if (isPlaying) "Pause" else "Play"
+                    renderer.setMusicPlaybackActive(isPlaying, currentAudioIndex)
+                    applyMusicVolume()
+                }
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_READY) {
+                        applyMusicSoundBoost()
+                    }
+                }
+            })
+        }
+        musicPlayer = aPlayer
+        applyCinemaVolume()
+        applyMusicVolume()
     }
 
-    private fun attachVideoSurface(surface: Surface) {
-        videoSurface = surface
-        exoPlayer?.setVideoSurface(surface)
+    private fun attachGlVideoSurface(surface: Surface) {
+        glVideoSurface = surface
+        if (!isFullscreenVideo) {
+            cinemaPlayer?.setVideoSurface(surface)
+        }
+    }
+
+    private fun enterFullscreenVideo() {
+        if (videos.isEmpty()) {
+            Toast.makeText(this, "No videos available", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val player = cinemaPlayer ?: return
+        if (player.playbackState == Player.STATE_IDLE) {
+            prepareCinemaVideo(autoPlay = true)
+        }
+        isFullscreenVideo = true
+        closeMediaWindow()
+        val item = videos[currentVideoIndex.coerceIn(0, videos.lastIndex)]
+        fullscreenVideoOverlay.open(item.title, currentVideoW.coerceAtLeast(item.width), currentVideoH.coerceAtLeast(item.height))
+        applyCinemaVolume()
     }
 
     private fun prepareCinemaVideo(autoPlay: Boolean) {
@@ -1010,14 +1359,19 @@ class MainActivity : AppCompatActivity() {
         }
         val item = videos[currentVideoIndex.coerceIn(0, videos.lastIndex)]
         cinemaTitleText.text = "${currentVideoIndex + 1}/${videos.size} · ${item.title}"
+        currentVideoW = item.width
+        currentVideoH = item.height
         renderer.setVideoAspectRatio(item.aspectRatio)
         val uri = item.uri ?: return
-        val player = exoPlayer ?: return
+        val player = cinemaPlayer ?: return
         player.setMediaItem(ExoMediaItem.fromUri(uri))
         player.prepare()
-        applyEffectiveVolume()
+        applyCinemaVolume()
         player.playWhenReady = autoPlay
         renderer.setVideoPlaybackActive(autoPlay, currentVideoIndex)
+        if (isFullscreenVideo) {
+            fullscreenVideoOverlay.updateVideoInfo(item.title, item.width, item.height)
+        }
     }
 
     private fun switchCinemaVideo(delta: Int) {
@@ -1031,13 +1385,80 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "No videos found on phone", Toast.LENGTH_SHORT).show()
             return
         }
-        val player = exoPlayer ?: return
-        if (player.playbackState == Player.STATE_IDLE) {
-            prepareCinemaVideo(autoPlay = true)
-        } else if (player.isPlaying) {
-            player.pause()
-        } else {
-            player.play()
+        val player = cinemaPlayer ?: return
+        if (player.playbackState == Player.STATE_IDLE) prepareCinemaVideo(autoPlay = true)
+        else if (player.isPlaying) player.pause()
+        else player.play()
+    }
+
+    private fun seekCinemaBy(deltaMs: Long) {
+        val player = cinemaPlayer ?: return
+        val dur = player.duration.coerceAtLeast(0L)
+        val next = (player.currentPosition + deltaMs).coerceIn(0L, if (dur > 0L) dur else Long.MAX_VALUE)
+        player.seekTo(next)
+    }
+
+    private fun prepareMusicTrack(autoPlay: Boolean) {
+        if (audios.isEmpty()) {
+            musicTitleText.text = "No audio files found"
+            musicPlayBtn.text = "Play"
+            renderer.setMusicPlaybackActive(false, 0)
+            return
+        }
+        val item = audios[currentAudioIndex.coerceIn(0, audios.lastIndex)]
+        musicTitleText.text = "${currentAudioIndex + 1}/${audios.size} · ${item.title}"
+        val uri = item.uri ?: return
+        val player = musicPlayer ?: return
+        player.setMediaItem(ExoMediaItem.fromUri(uri))
+        player.prepare()
+        applyMusicVolume()
+        player.playWhenReady = autoPlay
+        renderer.setMusicPlaybackActive(autoPlay, currentAudioIndex)
+    }
+
+    private fun switchMusicTrack(delta: Int) {
+        if (audios.isEmpty()) return
+        currentAudioIndex = (currentAudioIndex + delta + audios.size) % audios.size
+        prepareMusicTrack(autoPlay = true)
+    }
+
+    private fun toggleMusicPlayback() {
+        if (audios.isEmpty()) {
+            Toast.makeText(this, "No songs/audio found on phone", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val player = musicPlayer ?: return
+        if (player.playbackState == Player.STATE_IDLE) prepareMusicTrack(autoPlay = true)
+        else if (player.isPlaying) player.pause()
+        else player.play()
+    }
+
+    private fun seekMusicBy(deltaMs: Long) {
+        val player = musicPlayer ?: return
+        val dur = player.duration.coerceAtLeast(0L)
+        val next = (player.currentPosition + deltaMs).coerceIn(0L, if (dur > 0L) dur else Long.MAX_VALUE)
+        player.seekTo(next)
+    }
+
+    private fun syncTimelinesAndVisualEnergy() {
+        cinemaPlayer?.let { vp ->
+            val pos = vp.currentPosition.coerceAtLeast(0L)
+            val dur = vp.duration.coerceAtLeast(0L)
+            if (!cinemaUserSeeking && dur > 0L) {
+                cinemaTimeText.text = "${formatDuration(pos)} / ${formatDuration(dur)}"
+                cinemaTimelineSeek.progress = ((pos * 1000L) / dur).toInt().coerceIn(0, 1000)
+            }
+            if (isFullscreenVideo) {
+                fullscreenVideoOverlay.updatePlaybackState(vp.isPlaying, pos, dur)
+            }
+        }
+        musicPlayer?.let { ap ->
+            val pos = ap.currentPosition.coerceAtLeast(0L)
+            val dur = ap.duration.coerceAtLeast(0L)
+            if (!musicUserSeeking && dur > 0L) {
+                musicTimeText.text = "${formatDuration(pos)} / ${formatDuration(dur)}"
+                musicTimelineSeek.progress = ((pos * 1000L) / dur).toInt().coerceIn(0, 1000)
+            }
         }
     }
 
@@ -1046,11 +1467,13 @@ class MainActivity : AppCompatActivity() {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
                 Manifest.permission.READ_MEDIA_IMAGES,
                 Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_AUDIO,
                 Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
             )
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
                 Manifest.permission.READ_MEDIA_IMAGES,
-                Manifest.permission.READ_MEDIA_VIDEO
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_AUDIO
             )
             else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
@@ -1080,11 +1503,16 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             val loadedPhotos = MediaRepository.loadPhotos(this@MainActivity)
             val loadedVideos = MediaRepository.loadVideos(this@MainActivity)
+            val loadedAudios = MediaRepository.loadAudios(this@MainActivity)
             photos = loadedPhotos
             videos = loadedVideos
-            renderer.setMedia(loadedPhotos, loadedVideos)
-            if (renderer.currentRoom == RoomType.VIDEOS && exoPlayer?.playbackState == Player.STATE_IDLE) {
+            audios = loadedAudios
+            renderer.setMedia(loadedPhotos, loadedVideos, loadedAudios)
+            if (renderer.currentRoom == RoomType.VIDEOS && cinemaPlayer?.playbackState == Player.STATE_IDLE) {
                 prepareCinemaVideo(autoPlay = false)
+            }
+            if (renderer.currentRoom == RoomType.AUDIO && musicPlayer?.playbackState == Player.STATE_IDLE) {
+                prepareMusicTrack(autoPlay = false)
             }
         }
     }
@@ -1093,10 +1521,10 @@ class MainActivity : AppCompatActivity() {
         return TextView(this).apply {
             text = label
             setTextColor(textColor)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             gravity = Gravity.CENTER
-            setPadding(dp(10), 0, dp(10), 0)
-            background = makePillBg(bgColor, 0x55D8AB5C.toInt(), dp(15).toFloat())
+            setPadding(dp(9), 0, dp(9), 0)
+            background = makePillBg(bgColor, 0x55D8AB5C.toInt(), dp(14).toFloat())
             isClickable = true
             isFocusable = true
         }
@@ -1122,19 +1550,28 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         glView.onResume()
+        uiHandler.post(progressTicker)
     }
 
     override fun onPause() {
         super.onPause()
-        exoPlayer?.pause()
+        uiHandler.removeCallbacks(progressTicker)
+        cinemaPlayer?.pause()
+        musicPlayer?.pause()
         renderer.setVideoPlaybackActive(false, currentVideoIndex)
+        renderer.setMusicPlaybackActive(false, currentAudioIndex)
         glView.onPause()
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        exoPlayer?.release()
-        exoPlayer = null
+        uiHandler.removeCallbacks(progressTicker)
+        try { musicEnhancer?.release() } catch (_: Throwable) {}
+        musicEnhancer = null
+        cinemaPlayer?.release()
+        cinemaPlayer = null
+        musicPlayer?.release()
+        musicPlayer = null
         lightboxBitmap?.recycle()
         lightboxBitmap = null
         thumbCache.evictAll()

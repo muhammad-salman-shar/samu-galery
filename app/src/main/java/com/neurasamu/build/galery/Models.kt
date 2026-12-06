@@ -5,7 +5,9 @@ import android.net.Uri
 enum class RoomType(val title: String, val subtitle: String) {
     LOBBY("Central Lobby", "Open a gate to explore each wing"),
     PHOTOS("Photos Gallery", "Curated 3D exhibition corridor"),
-    VIDEOS("Cinema Room", "Private theater with live playback")
+    VIDEOS("Cinema Room", "Private theater with live playback"),
+    AUDIO("Music Hub", "3D DJ Stage & spatial sound lounge"),
+    CUSTOM("Custom Room", "Your personal curated 3D wing")
 }
 
 enum class FpsTarget(val label: String, val fps: Int) {
@@ -29,11 +31,19 @@ data class MediaItem(
     val width: Int,
     val height: Int,
     val durationMs: Long = 0L,
-    val proceduralIndex: Int = -1
+    val proceduralIndex: Int = -1,
+    val isAudio: Boolean = false,
+    val artist: String = ""
 ) {
     val aspectRatio: Float
         get() {
             if (width <= 0 || height <= 0) return 1.33f
-            return (width.toFloat() / height.toFloat()).coerceIn(0.5f, 2.2f)
+            return (width.toFloat() / height.toFloat()).coerceIn(0.45f, 2.4f)
         }
 }
+
+data class CustomRoomFolder(
+    val id: String,
+    val name: String,
+    val items: MutableList<MediaItem> = mutableListOf()
+)
