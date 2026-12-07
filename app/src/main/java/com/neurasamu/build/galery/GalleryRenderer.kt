@@ -811,8 +811,8 @@ class GalleryRenderer(
 
         // Render sliding window of frames (wider look-ahead so distant frames visibly shrink into perspective!)
         val centerPair = max(0, ((-camX - 9.0f) / spacing).toInt())
-        val minPair = max(0, centerPair - 4)
-        val maxPair = min(pairs - 1, centerPair + 8)
+        val minPair = max(0, centerPair - 3)
+        val maxPair = min(pairs - 1, centerPair + 6)
         for (p in minPair..maxPair) {
             val xPos = -(9.0f + p * spacing)
             val northIdx = p * 2
@@ -837,9 +837,9 @@ class GalleryRenderer(
         GLES20.glDepthMask(true)
         GLES20.glDisable(GLES20.GL_BLEND)
 
-        // Keep memory crisp & light for 1280px sharp textures
-        if (loadedTextures.size > 24) {
-            evictOldestTextures(18)
+        // Keep generous cache above active window so visible photos NEVER flicker or vanish!
+        if (loadedTextures.size > 48) {
+            evictOldestTextures(36)
         }
     }
 
@@ -1507,7 +1507,7 @@ class GalleryRenderer(
         }
         if (inFlightLoads.add(item.id)) {
             decodeExecutor.execute {
-                val bmp = MediaRepository.decodeWallBitmap(context, item, 1280)
+                val bmp = MediaRepository.decodeWallBitmap(context, item, 1024)
                 if (bmp != null) {
                     pendingUploads.offer(item.id to bmp)
                 } else {
@@ -1519,32 +1519,38 @@ class GalleryRenderer(
     }
 
     private fun processPendingTextureUpload() {
-        val pair = pendingUploads.poll() ?: return
-        val (id, bmp) = pair
-        try {
-            if (bmp.width > 0 && bmp.height > 0) {
-                textureAspects[id] = bmp.width.toFloat() / bmp.height.toFloat()
+        for (k in 0 until 2) {
+            val pair = pendingUploads.poll() ?: break
+            val (id, bmp) = pair
+            try {
+                if (bmp.width > 0 && bmp.height > 0) {
+                    textureAspects[id] = bmp.width.toFloat() / bmp.height.toFloat()
+                }
+                val texId = uploadBitmapTexture(bmp, repeat = false)
+                loadedTextures[id] = texId
+                textureLastUsed[id] = frameCounter
+            } finally {
+                bmp.recycle()
+                inFlightLoads.remove(id)
             }
-            val texId = uploadBitmapTexture(bmp, repeat = false)
-            loadedTextures[id] = texId
-            textureLastUsed[id] = frameCounter
-        } finally {
-            bmp.recycle()
-            inFlightLoads.remove(id)
         }
     }
 
     private fun evictOldestTextures(targetSize: Int) {
         val sorted = textureLastUsed.entries.sortedBy { it.value }
-        val toRemove = loadedTextures.size - targetSize
+        var toRemove = loadedTextures.size - targetSize
         if (toRemove <= 0) return
         val ids = IntArray(1)
-        for (i in 0 until min(toRemove, sorted.size)) {
-            val key = sorted[i].key
+        for (entry in sorted) {
+            if (toRemove <= 0) break
+            // Never evict a photo that was drawn on screen recently!
+            if (frameCounter - entry.value < 30L) continue
+            val key = entry.key
             val tex = loadedTextures.remove(key) ?: continue
             textureLastUsed.remove(key)
             ids[0] = tex
             GLES20.glDeleteTextures(1, ids, 0)
+            toRemove--
         }
     }
 
