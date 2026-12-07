@@ -2,11 +2,26 @@ package com.neurasamu.build.galery
 
 import android.net.Uri
 
+enum class RoomCategory(val label: String, val icon: String, val accentColor: Int) {
+    PHOTOS("Photos", "🖼", 0xFFD8AB5C.toInt()),
+    VIDEOS("Videos", "🎬", 0xFF9D6BFF.toInt()),
+    AUDIO("Audios", "🎵", 0xFF00E5FF.toInt()),
+    DOCUMENTS("Documents", "📄", 0xFF7FD6A4.toInt()),
+    OTHERS("Others (Mixed)", "📦", 0xFFFF9E6D.toInt());
+
+    companion object {
+        fun fromName(raw: String?): RoomCategory {
+            return entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: PHOTOS
+        }
+    }
+}
+
 enum class RoomType(val title: String, val subtitle: String) {
     LOBBY("Central Lobby", "Open a gate to explore each wing"),
     PHOTOS("Photos Gallery", "Curated 3D exhibition corridor"),
     VIDEOS("Cinema Room", "Private theater with live playback"),
     AUDIO("Music Hub", "3D DJ Stage & spatial sound lounge"),
+    DOCUMENTS("Documents Library", "3D reading hall & file archive"),
     CUSTOM("Custom Room", "Your personal curated 3D wing")
 }
 
@@ -33,7 +48,9 @@ data class MediaItem(
     val durationMs: Long = 0L,
     val proceduralIndex: Int = -1,
     val isAudio: Boolean = false,
-    val artist: String = ""
+    val artist: String = "",
+    val isDocument: Boolean = false,
+    val mimeType: String = ""
 ) {
     val aspectRatio: Float
         get() {
@@ -45,5 +62,6 @@ data class MediaItem(
 data class CustomRoomFolder(
     val id: String,
     val name: String,
+    val category: RoomCategory = RoomCategory.PHOTOS,
     val items: MutableList<MediaItem> = mutableListOf()
 )

@@ -31,6 +31,8 @@ class CustomRoomManagerOverlay(
     private val thumbCache: LruCache<Long, Bitmap>,
     private val getAllPhotos: () -> List<MediaItem>,
     private val getAllVideos: () -> List<MediaItem>,
+    private val getAllAudios: () -> List<MediaItem> = { emptyList() },
+    private val getAllDocuments: () -> List<MediaItem> = { emptyList() },
     private val onEnterCustomRoom: (CustomRoomFolder) -> Unit,
     private val onRoomsSaved: (List<CustomRoomFolder>) -> Unit
 ) : FrameLayout(context) {
@@ -40,7 +42,7 @@ class CustomRoomManagerOverlay(
     private val folders = mutableListOf<CustomRoomFolder>()
     private var mode = ScreenMode.FOLDERS
     private var activeFolder: CustomRoomFolder? = null
-    private var pickerShowVideos = false
+    private var othersFilterCat: RoomCategory = RoomCategory.PHOTOS
     private val selectedForAdd = LinkedHashSet<Long>()
 
     private val headerTitle: TextView
@@ -61,7 +63,6 @@ class CustomRoomManagerOverlay(
             setPadding(dp(14), dp(14), dp(14), dp(14))
         }
 
-        // Top File-Manager Header Bar
         val topBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -85,7 +86,7 @@ class CustomRoomManagerOverlay(
         secondaryBtn = makeBtn("Add Files", 0xAA25283B.toInt(), Color.WHITE).apply {
             visibility = View.GONE
         }
-        primaryBtn = makeBtn("+ New Folder", 0xFFD8AB5C.toInt(), Color.parseColor("#181208")).apply {
+        primaryBtn = makeBtn("+ New Room", 0xFFD8AB5C.toInt(), Color.parseColor("#181208")).apply {
             typeface = Typeface.DEFAULT_BOLD
         }
         val closeBtn = makeBtn("Close", 0xAA2A2028.toInt(), Color.parseColor("#FFB4B4")).apply {
@@ -99,16 +100,9 @@ class CustomRoomManagerOverlay(
         topBar.addView(closeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)))
         mainCol.addView(topBar)
 
-        scrollView = ScrollView(context).apply {
-            setPadding(0, dp(12), 0, 0)
-        }
-        contentRows = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        scrollView.addView(
-            contentRows,
-            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        )
+        scrollView = ScrollView(context).apply { setPadding(0, dp(12), 0, 0) }
+        contentRows = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        scrollView.addView(contentRows, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         mainCol.addView(scrollView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         addView(mainCol, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -164,16 +158,26 @@ class CustomRoomManagerOverlay(
         }
     }
 
+    private fun parentWingDescription(cat: RoomCategory): String {
+        return when (cat) {
+            RoomCategory.PHOTOS -> "Door inside Photos Gallery"
+            RoomCategory.VIDEOS -> "Door inside Cinema Room"
+            RoomCategory.AUDIO -> "Door inside Music Hub"
+            RoomCategory.DOCUMENTS -> "Door inside Documents Library"
+            RoomCategory.OTHERS -> "Door inside Central Lobby (Mixed)"
+        }
+    }
+
     private fun renderFoldersList() {
         backBtn.visibility = View.GONE
         secondaryBtn.visibility = View.GONE
-        headerTitle.text = "Room Folders (${folders.size})"
-        primaryBtn.text = "+ New Folder"
-        primaryBtn.setOnClickListener { promptCreateFolder() }
+        headerTitle.text = "Custom 3D Rooms (${folders.size})"
+        primaryBtn.text = "+ New Room"
+        primaryBtn.setOnClickListener { promptCategoryThenName() }
 
         if (folders.isEmpty()) {
             val empty = TextView(context).apply {
-                text = "No custom room folders yet.\nTap '+ New Folder' to create your first custom 3D room, add photos or videos, and explore it in 3D!"
+                text = "No custom rooms created yet.\nTap '+ New Room', pick a category (Photos, Videos, Audios, Documents, or Others), and its 3D Door will automatically appear inside that room!"
                 setTextColor(Color.parseColor("#B8B0A0"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 gravity = Gravity.CENTER
@@ -187,7 +191,7 @@ class CustomRoomManagerOverlay(
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = makePillBg(0xFF151824.toInt(), 0x55D8AB5C.toInt(), dp(14).toFloat())
+                background = makePillBg(0xFF151824.toInt(), folder.category.accentColor, dp(14).toFloat())
                 setPadding(dp(14), dp(12), dp(12), dp(12))
                 setOnClickListener {
                     activeFolder = folder
@@ -197,7 +201,7 @@ class CustomRoomManagerOverlay(
             }
 
             val icon = TextView(context).apply {
-                text = "📁"
+                text = folder.category.icon
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
                 setPadding(0, 0, dp(12), 0)
             }
@@ -208,13 +212,13 @@ class CustomRoomManagerOverlay(
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                 typeface = Typeface.DEFAULT_BOLD
             }
-            val countTxt = TextView(context).apply {
-                text = "${folder.items.size} file${if (folder.items.size == 1) "" else "s"} inside"
-                setTextColor(Color.parseColor("#B8B0A0"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            val subTxt = TextView(context).apply {
+                text = "${folder.category.label} · ${folder.items.size} file(s) · ${parentWingDescription(folder.category)}"
+                setTextColor(folder.category.accentColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             }
             infoCol.addView(nameTxt)
-            infoCol.addView(countTxt)
+            infoCol.addView(subTxt)
 
             val openBtn = makeBtn("Files", 0xAA25283B.toInt(), Color.WHITE).apply {
                 setOnClickListener {
@@ -223,14 +227,14 @@ class CustomRoomManagerOverlay(
                     renderCurrentScreen()
                 }
             }
-            val enter3dBtn = makeBtn("Enter 3D", 0xFFD8AB5C.toInt(), Color.parseColor("#181208")).apply {
+            val enter3dBtn = makeBtn("Enter 3D", folder.category.accentColor, Color.parseColor("#11131A")).apply {
                 typeface = Typeface.DEFAULT_BOLD
                 setOnClickListener {
                     if (folder.items.isEmpty()) {
-                        Toast.makeText(context, "Add at least 1 photo/file to this folder first", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Add at least 1 file to '${folder.name}' first", Toast.LENGTH_SHORT).show()
                         activeFolder = folder
                         mode = ScreenMode.ADD_PICKER
-                        pickerShowVideos = false
+                        othersFilterCat = RoomCategory.PHOTOS
                         selectedForAdd.clear()
                         renderCurrentScreen()
                     } else {
@@ -265,13 +269,13 @@ class CustomRoomManagerOverlay(
     private fun renderFolderDetail() {
         val folder = activeFolder ?: return
         backBtn.visibility = View.VISIBLE
-        headerTitle.text = "📁 ${folder.name} (${folder.items.size})"
+        headerTitle.text = "${folder.category.icon} ${folder.name} (${folder.items.size})"
 
         secondaryBtn.visibility = View.VISIBLE
-        secondaryBtn.text = "+ Add Files"
+        secondaryBtn.text = "+ Add ${folder.category.label}"
         secondaryBtn.setOnClickListener {
             mode = ScreenMode.ADD_PICKER
-            pickerShowVideos = false
+            othersFilterCat = RoomCategory.PHOTOS
             selectedForAdd.clear()
             renderCurrentScreen()
         }
@@ -288,7 +292,7 @@ class CustomRoomManagerOverlay(
 
         if (folder.items.isEmpty()) {
             val empty = TextView(context).apply {
-                text = "This folder is empty.\nTap '+ Add Files' to pick photos/videos for your custom 3D room."
+                text = "This ${folder.category.label} room is empty.\nTap '+ Add ${folder.category.label}' to add files."
                 setTextColor(Color.parseColor("#B8B0A0"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 gravity = Gravity.CENTER
@@ -299,7 +303,7 @@ class CustomRoomManagerOverlay(
         }
 
         val hint = TextView(context).apply {
-            text = "Tap any item to remove it from this room folder:"
+            text = "${parentWingDescription(folder.category)} · Tap any item to remove:"
             setTextColor(Color.parseColor("#B8B0A0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setPadding(dp(4), 0, dp(4), dp(8))
@@ -321,22 +325,31 @@ class CustomRoomManagerOverlay(
     private fun renderAddMediaPicker() {
         val folder = activeFolder ?: return
         backBtn.visibility = View.VISIBLE
-        headerTitle.text = "Pick Files → ${folder.name}"
+        headerTitle.text = "Add ${folder.category.label} → ${folder.name}"
 
-        secondaryBtn.visibility = View.VISIBLE
-        secondaryBtn.text = if (pickerShowVideos) "Show Photos" else "Show Videos"
-        secondaryBtn.setOnClickListener {
-            pickerShowVideos = !pickerShowVideos
-            renderCurrentScreen()
+        if (folder.category == RoomCategory.OTHERS) {
+            secondaryBtn.visibility = View.VISIBLE
+            secondaryBtn.text = "Filter: ${othersFilterCat.label}"
+            secondaryBtn.setOnClickListener {
+                othersFilterCat = when (othersFilterCat) {
+                    RoomCategory.PHOTOS -> RoomCategory.VIDEOS
+                    RoomCategory.VIDEOS -> RoomCategory.AUDIO
+                    RoomCategory.AUDIO -> RoomCategory.DOCUMENTS
+                    else -> RoomCategory.PHOTOS
+                }
+                renderCurrentScreen()
+            }
+        } else {
+            secondaryBtn.visibility = View.GONE
         }
 
-        primaryBtn.text = "Add (${selectedForAdd.size})"
+        primaryBtn.text = "Done (${selectedForAdd.size})"
         primaryBtn.setOnClickListener {
             if (selectedForAdd.isEmpty()) {
-                Toast.makeText(context, "Tap photos or videos to select them first", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Select at least 1 item first", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            val pool = getAllPhotos() + getAllVideos()
+            val pool = getAllPhotos() + getAllVideos() + getAllAudios() + getAllDocuments()
             val existingIds = folder.items.map { it.id }.toHashSet()
             var added = 0
             for (id in selectedForAdd) {
@@ -351,15 +364,23 @@ class CustomRoomManagerOverlay(
             }
             persist()
             selectedForAdd.clear()
-            Toast.makeText(context, "Added $added file(s) to ${folder.name}", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Added $added file(s) & created 3D Door!", Toast.LENGTH_SHORT).show()
             mode = ScreenMode.FOLDER_DETAIL
             renderCurrentScreen()
         }
 
-        val source = if (pickerShowVideos) getAllVideos() else getAllPhotos()
+        val activeCat = if (folder.category == RoomCategory.OTHERS) othersFilterCat else folder.category
+        val source = when (activeCat) {
+            RoomCategory.PHOTOS -> getAllPhotos()
+            RoomCategory.VIDEOS -> getAllVideos()
+            RoomCategory.AUDIO -> getAllAudios()
+            RoomCategory.DOCUMENTS -> getAllDocuments()
+            RoomCategory.OTHERS -> getAllPhotos()
+        }
+
         if (source.isEmpty()) {
             val empty = TextView(context).apply {
-                text = if (pickerShowVideos) "No videos found on phone" else "No photos found on phone"
+                text = "No ${activeCat.label} found on this device"
                 setTextColor(Color.parseColor("#B8B0A0"))
                 gravity = Gravity.CENTER
                 setPadding(dp(20), dp(48), dp(20), dp(20))
@@ -427,7 +448,12 @@ class CustomRoomManagerOverlay(
                     }
 
                     val lbl = TextView(context).apply {
-                        text = if (item.isVideo) "VID" else item.title
+                        text = when {
+                            item.isVideo -> "VID · ${item.title}"
+                            item.isAudio -> "♫ ${item.title}"
+                            item.isDocument -> "${item.artist} · ${item.title}"
+                            else -> item.title
+                        }
                         setTextColor(Color.WHITE)
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
                         maxLines = 1
@@ -469,23 +495,40 @@ class CustomRoomManagerOverlay(
         }
     }
 
-    private fun promptCreateFolder() {
+    private fun promptCategoryThenName() {
+        val cats = RoomCategory.entries
+        val labels = cats.map { "${it.icon}  ${it.label}  —  ${parentWingDescription(it)}" }.toTypedArray()
+        AlertDialog.Builder(context)
+            .setTitle("Step 1: Choose Room Category")
+            .setItems(labels) { _, which ->
+                val chosenCat = cats[which]
+                promptRoomName(chosenCat)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun promptRoomName(category: RoomCategory) {
         val input = EditText(context).apply {
-            hint = "Folder name (e.g. Favorites, Family, Work)"
+            hint = "Enter room name (e.g. Favorites, Family, Work)"
             setSingleLine(true)
             setPadding(dp(16), dp(12), dp(16), dp(12))
         }
         AlertDialog.Builder(context)
-            .setTitle("Create New Room Folder")
+            .setTitle("Step 2: ${category.icon} ${category.label} Room Name")
             .setView(input)
             .setPositiveButton("Create") { _, _ ->
-                val name = input.text.toString().trim().ifEmpty { "Room ${folders.size + 1}" }
-                val folder = CustomRoomFolder(id = "room_${System.currentTimeMillis()}", name = name)
+                val name = input.text.toString().trim().ifEmpty { "${category.label} ${folders.size + 1}" }
+                val folder = CustomRoomFolder(
+                    id = "room_${System.currentTimeMillis()}",
+                    name = name,
+                    category = category
+                )
                 folders.add(0, folder)
                 persist()
                 activeFolder = folder
                 mode = ScreenMode.ADD_PICKER
-                pickerShowVideos = false
+                othersFilterCat = RoomCategory.PHOTOS
                 selectedForAdd.clear()
                 renderCurrentScreen()
             }

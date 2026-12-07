@@ -25,7 +25,6 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
-import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -34,9 +33,13 @@ import kotlin.math.sin
 enum class TargetType {
     NONE,
     PHOTO,
+    DOCUMENT,
     GATE_CINEMA,
     GATE_PHOTOS,
     GATE_AUDIO,
+    GATE_DOCUMENTS,
+    CUSTOM_DOOR,
+    EXIT_CUSTOM,
     SOFA_SIT,
     SOFA_STAND,
     CINEMA_SCREEN,
@@ -46,7 +49,17 @@ enum class TargetType {
 data class TargetInfo(
     val type: TargetType = TargetType.NONE,
     val index: Int = -1,
-    val label: String = ""
+    val label: String = "",
+    val customFolderId: String = ""
+)
+
+private data class DoorPlacement(
+    val folder: CustomRoomFolder,
+    val x: Float,
+    val z: Float,
+    val rotY: Float,
+    val nx: Float,
+    val nz: Float
 )
 
 class GalleryRenderer(
@@ -77,6 +90,11 @@ class GalleryRenderer(
     private var signPhotosTexId = 0
     private var signVideosTexId = 0
     private var signAudioTexId = 0
+    private var signDocsTexId = 0
+
+    // Dynamic custom-door nameplate textures
+    private val doorSignTextures = ConcurrentHashMap<String, Int>()
+    private val activeDoorPlacements = ArrayList<DoorPlacement>()
 
     // Hardware zero-copy Video SurfaceTexture
     private var videoTexId = 0
@@ -87,21 +105,24 @@ class GalleryRenderer(
     @Volatile private var currentVideoAspect = 16f / 9f
     private val videoTexMatrix = FloatArray(16)
 
-    // Media lists + active custom room override
+    // Media lists + Custom room folders
     @Volatile private var photos: List<MediaItem> = MediaRepository.createProceduralGallery()
     @Volatile private var videos: List<MediaItem> = emptyList()
     @Volatile private var audios: List<MediaItem> = emptyList()
-    @Volatile private var customItems: List<MediaItem> = emptyList()
-    @Volatile private var isCustomRoomActive = false
+    @Volatile private var documents: List<MediaItem> = MediaRepository.createSampleDocuments()
+    @Volatile private var customFolders: List<CustomRoomFolder> = emptyList()
+    @Volatile var activeCustomFolder: CustomRoomFolder? = null
+        private set
+
     @Volatile private var currentVideoIndex = 0
     @Volatile private var currentAudioIndex = 0
 
-    // Live visual sound reactivity (0.0 = quiet/muted .. 1.6 = boosted loud!)
+    // Live visual sound reactivity
     @Volatile private var cinemaVisualEnergy = 0f
     @Volatile private var musicVisualEnergy = 0f
     @Volatile private var musicPlaying = false
 
-    // Async texture streaming pool (high-clarity 1280px textures!)
+    // Async texture streaming pool (generous cache, zero flicker!)
     private val decodeExecutor = Executors.newFixedThreadPool(2)
     private val loadedTextures = ConcurrentHashMap<Long, Int>()
     private val textureAspects = ConcurrentHashMap<Long, Float>()
@@ -110,15 +131,17 @@ class GalleryRenderer(
     private val inFlightLoads = Collections.synchronizedSet(HashSet<Long>())
     private var frameCounter = 0L
 
-    // Connected World Room & 3 Swinging Gates
+    // Connected World Room & 4 Main Swinging Gates
     @Volatile var currentRoom: RoomType = RoomType.LOBBY
         private set
     @Volatile private var cinemaDoorWantedOpen = false
     @Volatile private var photosDoorWantedOpen = false
     @Volatile private var audioDoorWantedOpen = false
+    @Volatile private var docsDoorWantedOpen = false
     private var cinemaDoorAngle = 0f
     private var photosDoorAngle = 0f
     private var audioDoorAngle = 0f
+    private var docsDoorAngle = 0f
 
     // Sofa sitting state
     @Volatile private var isSeated = false
@@ -159,31 +182,114 @@ class GalleryRenderer(
 
     private var lastTarget = TargetInfo()
 
-    fun setMedia(photoList: List<MediaItem>, videoList: List<MediaItem>, audioList: List<MediaItem>) {
+    fun setMedia(
+        photoList: List<MediaItem>,
+        videoList: List<MediaItem>,
+        audioList: List<MediaItem>,
+        docList: List<MediaItem>
+    ) {
         photos = if (photoList.isEmpty()) MediaRepository.createProceduralGallery() else photoList
         videos = videoList
         audios = audioList
-        if (currentVideoIndex >= videos.size) currentVideoIndex = 0
-        if (currentAudioIndex >= audios.size) currentAudioIndex = 0
-        videos.getOrNull(currentVideoIndex)?.let { currentVideoAspect = it.aspectRatio }
+        documents = if (docList.isEmpty()) MediaRepository.createSampleDocuments() else docList
+        if (currentVideoIndex >= getActiveVideoList().size) currentVideoIndex = 0
+        if (currentAudioIndex >= getActiveAudioList().size) currentAudioIndex = 0
+        getActiveVideoList().getOrNull(currentVideoIndex)?.let { currentVideoAspect = it.aspectRatio }
     }
 
-    fun openCustomRoom(items: List<MediaItem>) {
-        customItems = items
-        isCustomRoomActive = true
+    fun setCustomFolders(folders: List<CustomRoomFolder>) {
+        customFolders = folders.toList()
+        // Refresh active custom folder if it was edited/deleted
+        activeCustomFolder?.let { active ->
+            val updated = customFolders.firstOrNull { it.id == active.id }
+            if (updated == null) {
+                exitCustomRoom()
+            } else {
+                activeCustomFolder = updated
+            }
+        }
+    }
+
+    fun getActivePhotoList(): List<MediaItem> {
+        val cf = activeCustomFolder
+        return if (cf != null && (cf.category == RoomCategory.PHOTOS || cf.category == RoomCategory.OTHERS)) {
+            cf.items
+        } else photos
+    }
+
+    fun getActiveDocumentList(): List<MediaItem> {
+        val cf = activeCustomFolder
+        return if (cf != null && cf.category == RoomCategory.DOCUMENTS) cf.items else documents
+    }
+
+    fun getActiveVideoList(): List<MediaItem> {
+        val cf = activeCustomFolder
+        return if (cf != null && cf.category == RoomCategory.VIDEOS) cf.items else videos
+    }
+
+    fun getActiveAudioList(): List<MediaItem> {
+        val cf = activeCustomFolder
+        return if (cf != null && cf.category == RoomCategory.AUDIO) cf.items else audios
+    }
+
+    fun enterCustomRoom(folder: CustomRoomFolder) {
+        activeCustomFolder = folder
         isSeated = false
         velX = 0f
         velZ = 0f
-        camX = -7.8f
-        camZ = 0f
-        camYaw = (PI * 0.5).toFloat()
         camPitch = 0f
-        currentRoom = RoomType.CUSTOM
-        onRoomChanged(RoomType.CUSTOM)
+        currentVideoIndex = 0
+        currentAudioIndex = 0
+        val targetRoom = when (folder.category) {
+            RoomCategory.PHOTOS, RoomCategory.OTHERS -> RoomType.PHOTOS
+            RoomCategory.VIDEOS -> RoomType.VIDEOS
+            RoomCategory.AUDIO -> RoomType.AUDIO
+            RoomCategory.DOCUMENTS -> RoomType.DOCUMENTS
+        }
+        placePlayerInRoom(targetRoom)
+        currentRoom = targetRoom
+        onRoomChanged(targetRoom)
     }
 
-    fun getActiveGalleryList(): List<MediaItem> {
-        return if (isCustomRoomActive) customItems else photos
+    fun exitCustomRoom() {
+        val cf = activeCustomFolder ?: return
+        activeCustomFolder = null
+        isSeated = false
+        velX = 0f
+        velZ = 0f
+        camPitch = 0f
+        currentVideoIndex = 0
+        currentAudioIndex = 0
+        val parentRoom = when (cf.category) {
+            RoomCategory.PHOTOS -> RoomType.PHOTOS
+            RoomCategory.VIDEOS -> RoomType.VIDEOS
+            RoomCategory.AUDIO -> RoomType.AUDIO
+            RoomCategory.DOCUMENTS -> RoomType.DOCUMENTS
+            RoomCategory.OTHERS -> RoomType.LOBBY
+        }
+        placePlayerInRoom(parentRoom)
+        currentRoom = parentRoom
+        onRoomChanged(parentRoom)
+    }
+
+    private fun placePlayerInRoom(room: RoomType) {
+        when (room) {
+            RoomType.LOBBY -> {
+                camX = 0f; camZ = 2.2f; camYaw = 0f
+            }
+            RoomType.PHOTOS, RoomType.CUSTOM -> {
+                camX = -7.6f; camZ = 0f; camYaw = (PI * 0.5).toFloat()
+            }
+            RoomType.VIDEOS -> {
+                camX = 0f; camZ = -8.0f; camYaw = 0f
+            }
+            RoomType.AUDIO -> {
+                camX = 8.2f; camZ = 0f; camYaw = -(PI * 0.5).toFloat()
+            }
+            RoomType.DOCUMENTS -> {
+                camX = 0f; camZ = 7.6f; camYaw = PI.toFloat() // face +Z down library corridor
+            }
+        }
     }
 
     fun setJoystick(x: Float, y: Float) {
@@ -232,83 +338,77 @@ class GalleryRenderer(
         }
     }
 
-    fun toggleCinemaGate() {
-        cinemaDoorWantedOpen = !cinemaDoorWantedOpen
-    }
-
-    fun togglePhotosGate() {
-        photosDoorWantedOpen = !photosDoorWantedOpen
-    }
-
-    fun toggleAudioGate() {
-        audioDoorWantedOpen = !audioDoorWantedOpen
-    }
+    fun toggleCinemaGate() { cinemaDoorWantedOpen = !cinemaDoorWantedOpen }
+    fun togglePhotosGate() { photosDoorWantedOpen = !photosDoorWantedOpen }
+    fun toggleAudioGate() { audioDoorWantedOpen = !audioDoorWantedOpen }
+    fun toggleDocsGate() { docsDoorWantedOpen = !docsDoorWantedOpen }
 
     fun sitOnSofa() {
         isSeated = true
-        velX = 0f
-        velZ = 0f
-        camX = 0f
-        camZ = -10.35f
-        camYaw = 0f
-        camPitch = 0.06f
+        velX = 0f; velZ = 0f
+        camX = 0f; camZ = -10.35f
+        camYaw = 0f; camPitch = 0.06f
     }
 
     fun standUpFromSofa() {
         if (!isSeated) return
         isSeated = false
-        camX = 0f
-        camZ = -8.75f
+        camX = 0f; camZ = -8.75f
     }
 
     fun teleportToRoom(room: RoomType) {
-        if (room != RoomType.CUSTOM) {
-            isCustomRoomActive = false
-        }
+        activeCustomFolder = null
         isSeated = false
-        velX = 0f
-        velZ = 0f
+        velX = 0f; velZ = 0f
         camPitch = 0f
-        when (room) {
-            RoomType.LOBBY -> {
-                camX = 0f
-                camZ = 2.4f
-                camYaw = 0f
-            }
-            RoomType.PHOTOS, RoomType.CUSTOM -> {
-                camX = -7.8f
-                camZ = 0f
-                camYaw = (PI * 0.5).toFloat()
-            }
-            RoomType.VIDEOS -> {
-                camX = 0f
-                camZ = -8.2f
-                camYaw = 0f
-            }
-            RoomType.AUDIO -> {
-                camX = 8.4f
-                camZ = 0f
-                camYaw = -(PI * 0.5).toFloat() // face +X toward DJ Stage!
-            }
-        }
+        placePlayerInRoom(room)
         updateCurrentRoomIfChanged(force = true)
     }
 
     fun teleportToPhoto(index: Int) {
-        val list = getActiveGalleryList()
+        val list = getActivePhotoList()
         if (list.isEmpty()) return
         val safeIdx = index.coerceIn(0, list.lastIndex)
         isSeated = false
-        velX = 0f
-        velZ = 0f
+        velX = 0f; velZ = 0f
+        val startX = photosFirstFrameX()
         val pair = safeIdx / 2
         val isSouth = (safeIdx % 2 == 1)
-        val photoX = -(9.0f + pair * 4.4f)
-        camX = photoX
+        camX = startX - pair * 4.4f
         camZ = if (isSouth) 1.25f else -1.25f
         camYaw = if (isSouth) PI.toFloat() else 0f
         camPitch = 0.08f
         updateCurrentRoomIfChanged(force = false)
+    }
+
+    fun teleportToDocument(index: Int) {
+        val list = getActiveDocumentList()
+        if (list.isEmpty()) return
+        val safeIdx = index.coerceIn(0, list.lastIndex)
+        isSeated = false
+        velX = 0f; velZ = 0f
+        val startZ = docsFirstFrameZ()
+        val pair = safeIdx / 2
+        val isEast = (safeIdx % 2 == 1)
+        camZ = startZ + pair * 4.4f
+        camX = if (isEast) 1.25f else -1.25f
+        camYaw = if (isEast) -(PI * 0.5).toFloat() else (PI * 0.5).toFloat()
+        camPitch = 0.08f
+        updateCurrentRoomIfChanged(force = false)
+    }
+
+    private fun photosFirstFrameX(): Float {
+        if (activeCustomFolder != null) return -9.2f
+        val customCount = customFolders.count { it.category == RoomCategory.PHOTOS }
+        val foyerPairs = (customCount + 1) / 2
+        return -(9.2f + foyerPairs * 3.4f)
+    }
+
+    private fun docsFirstFrameZ(): Float {
+        if (activeCustomFolder != null) return 9.2f
+        val customCount = customFolders.count { it.category == RoomCategory.DOCUMENTS }
+        val foyerPairs = (customCount + 1) / 2
+        return 9.2f + foyerPairs * 3.4f
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
@@ -320,7 +420,7 @@ class GalleryRenderer(
         supportsAnisotropy = exts.contains("GL_EXT_texture_filter_anisotropic")
         if (supportsAnisotropy) {
             val maxArr = FloatArray(1)
-            GLES20.glGetFloatv(0x84FF, maxArr, 0) // GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
+            GLES20.glGetFloatv(0x84FF, maxArr, 0)
             maxAnisotropy = maxArr[0].coerceIn(1f, 8f)
         }
 
@@ -347,10 +447,15 @@ class GalleryRenderer(
             createSignBitmap("MUSIC HUB", "3D DJ Stage & Sound Boost", 0xFF00E5FF.toInt()),
             repeat = false
         )
+        signDocsTexId = uploadBitmapTexture(
+            createSignBitmap("DOCUMENTS", "3D Library & PDF Archive", 0xFF7FD6A4.toInt()),
+            repeat = false
+        )
 
         setupVideoSurfaceTexture()
         loadedTextures.clear()
         textureAspects.clear()
+        doorSignTextures.clear()
         inFlightLoads.clear()
         lastFrameNs = System.nanoTime()
     }
@@ -375,6 +480,7 @@ class GalleryRenderer(
         cinemaDoorAngle += ((if (cinemaDoorWantedOpen) 88f else 0f) - cinemaDoorAngle) * min(1f, dt * 6.5f)
         photosDoorAngle += ((if (photosDoorWantedOpen) 88f else 0f) - photosDoorAngle) * min(1f, dt * 6.5f)
         audioDoorAngle += ((if (audioDoorWantedOpen) 88f else 0f) - audioDoorAngle) * min(1f, dt * 6.5f)
+        docsDoorAngle += ((if (docsDoorWantedOpen) 88f else 0f) - docsDoorAngle) * min(1f, dt * 6.5f)
 
         val wantEye = if (isSeated) 1.24f else 1.68f
         seatEyeHeight += (wantEye - seatEyeHeight) * min(1f, dt * 8f)
@@ -406,7 +512,7 @@ class GalleryRenderer(
         Matrix.setLookAtM(viewMatrix, 0, camX, eyeY, camZ, lookX, lookY, lookZ, 0f, 1f, 0f)
         Matrix.multiplyMM(vpMatrix, 0, projMatrix, 0, viewMatrix, 0)
 
-        val inCorridor = (currentRoom == RoomType.PHOTOS || currentRoom == RoomType.CUSTOM)
+        val inCorridor = (currentRoom == RoomType.PHOTOS || currentRoom == RoomType.DOCUMENTS)
         val fogR = lerp(0.042f, 0.90f, currentDay)
         val fogG = lerp(0.046f, 0.87f, currentDay)
         val fogB = lerp(0.072f, 0.81f, currentDay)
@@ -429,7 +535,6 @@ class GalleryRenderer(
             lerp(0.22f, 0.43f, currentDay)
         )
         GLES20.glUniform3f(litShader.uFogColor, fogR, fogG, fogB)
-        // Dreamy horizon mist in Photos Gallery so corridor dissolves smoothly instead of hitting a harsh wall!
         val fogNear = if (inCorridor) lerp(10f, 12f, currentDay) else lerp(12f, 20f, currentDay)
         val fogFar = if (inCorridor) lerp(30f, 34f, currentDay) else lerp(42f, 64f, currentDay)
         GLES20.glUniform1f(litShader.uFogNear, fogNear)
@@ -443,22 +548,39 @@ class GalleryRenderer(
         )
         GLES20.glUniform1f(litShader.uLightIntensity, lerp(1.25f, 0.55f, currentDay))
 
-        val showLobby = (currentRoom == RoomType.LOBBY) ||
-            (currentRoom == RoomType.VIDEOS && cinemaDoorAngle > 2f) ||
-            ((currentRoom == RoomType.PHOTOS || currentRoom == RoomType.CUSTOM) && photosDoorAngle > 2f) ||
-            (currentRoom == RoomType.AUDIO && audioDoorAngle > 2f)
-        val showCinema = (currentRoom == RoomType.VIDEOS) ||
-            (currentRoom == RoomType.LOBBY && cinemaDoorAngle > 2f)
-        val showPhotos = (currentRoom == RoomType.PHOTOS || currentRoom == RoomType.CUSTOM) ||
-            (currentRoom == RoomType.LOBBY && photosDoorAngle > 2f)
-        val showAudio = (currentRoom == RoomType.AUDIO) ||
-            (currentRoom == RoomType.LOBBY && audioDoorAngle > 2f)
+        activeDoorPlacements.clear()
 
-        if (showLobby) renderLobby()
-        if (showPhotos) renderPhotosRoom()
-        if (showCinema) renderCinemaRoom()
-        if (showAudio) renderAudioRoom()
-        renderSwingingDoors()
+        if (activeCustomFolder != null) {
+            // Inside a Category Custom Room: render its dedicated 3D interior cleanly!
+            when (currentRoom) {
+                RoomType.PHOTOS -> renderPhotosRoom()
+                RoomType.VIDEOS -> renderCinemaRoom()
+                RoomType.AUDIO -> renderAudioRoom()
+                RoomType.DOCUMENTS -> renderDocumentsRoom()
+                else -> renderPhotosRoom()
+            }
+        } else {
+            val showLobby = (currentRoom == RoomType.LOBBY) ||
+                (currentRoom == RoomType.VIDEOS && cinemaDoorAngle > 2f) ||
+                (currentRoom == RoomType.PHOTOS && photosDoorAngle > 2f) ||
+                (currentRoom == RoomType.AUDIO && audioDoorAngle > 2f) ||
+                (currentRoom == RoomType.DOCUMENTS && docsDoorAngle > 2f)
+            val showCinema = (currentRoom == RoomType.VIDEOS) ||
+                (currentRoom == RoomType.LOBBY && cinemaDoorAngle > 2f)
+            val showPhotos = (currentRoom == RoomType.PHOTOS) ||
+                (currentRoom == RoomType.LOBBY && photosDoorAngle > 2f)
+            val showAudio = (currentRoom == RoomType.AUDIO) ||
+                (currentRoom == RoomType.LOBBY && audioDoorAngle > 2f)
+            val showDocs = (currentRoom == RoomType.DOCUMENTS) ||
+                (currentRoom == RoomType.LOBBY && docsDoorAngle > 2f)
+
+            if (showLobby) renderLobby()
+            if (showPhotos) renderPhotosRoom()
+            if (showCinema) renderCinemaRoom()
+            if (showAudio) renderAudioRoom()
+            if (showDocs) renderDocumentsRoom()
+            renderSwingingDoors()
+        }
 
         updateContextualTarget(eyeY)
 
@@ -483,8 +605,7 @@ class GalleryRenderer(
 
     private fun updateMovement(dt: Float) {
         if (isSeated) {
-            velX = 0f
-            velZ = 0f
+            velX = 0f; velZ = 0f
             return
         }
 
@@ -505,30 +626,31 @@ class GalleryRenderer(
         val spd = hypot(velX, velZ)
         if (spd > 0.25f) bobPhase += dt * spd * 2.5f
 
-        updateCurrentRoomIfChanged(force = false)
+        if (activeCustomFolder == null) {
+            updateCurrentRoomIfChanged(force = false)
+        }
     }
 
     private fun applyConnectedCollision(nx: Float, nz: Float) {
-        val cinemaOpen = cinemaDoorAngle > 45f
-        val photosOpen = photosDoorAngle > 45f
-        val audioOpen = audioDoorAngle > 45f
+        val inCustom = activeCustomFolder != null
+        val cinemaOpen = !inCustom && cinemaDoorAngle > 45f
+        val photosOpen = !inCustom && photosDoorAngle > 45f
+        val audioOpen = !inCustom && audioDoorAngle > 45f
+        val docsOpen = !inCustom && docsDoorAngle > 45f
 
         var x = nx
         var z = nz
 
-        val list = getActiveGalleryList()
-        val pairs = max(8, (list.size + 1) / 2)
-        val maxPhotoEndX = -(9.0f + pairs * 4.4f + 2.0f)
+        val photoPairs = max(8, (getActivePhotoList().size + 1) / 2)
+        val maxPhotoEndX = photosFirstFrameX() - photoPairs * 4.4f - 2.0f
+
+        val docPairs = max(6, (getActiveDocumentList().size + 1) / 2)
+        val maxDocEndZ = docsFirstFrameZ() + docPairs * 4.4f + 2.0f
 
         when {
-            // Inside Cinema Room (Z < -6.0)
             camZ < -6.0f -> {
                 if (z > -6.35f) {
-                    if (cinemaOpen && abs(x) < 0.92f) {
-                        x = x.coerceIn(-0.92f, 0.92f)
-                    } else {
-                        z = -6.35f
-                    }
+                    if (cinemaOpen && abs(x) < 0.92f) x = x.coerceIn(-0.92f, 0.92f) else z = -6.35f
                 }
                 if (z <= -6.35f) {
                     x = x.coerceIn(-5.05f, 5.05f)
@@ -541,39 +663,39 @@ class GalleryRenderer(
                     }
                 }
             }
-            // Inside Photos / Custom Corridor (X < -6.0)
+            camZ > 6.0f -> {
+                if (z < 6.35f) {
+                    if (docsOpen && abs(x) < 0.92f) x = x.coerceIn(-0.92f, 0.92f) else z = 6.35f
+                }
+                if (z >= 6.35f) {
+                    x = x.coerceIn(-3.15f, 3.15f)
+                    z = z.coerceIn(6.35f, maxDocEndZ)
+                }
+            }
             camX < -6.0f -> {
                 if (x > -6.35f) {
-                    if (photosOpen && abs(z) < 0.92f) {
-                        z = z.coerceIn(-0.92f, 0.92f)
-                    } else {
-                        x = -6.35f
-                    }
+                    if (photosOpen && abs(z) < 0.92f) z = z.coerceIn(-0.92f, 0.92f) else x = -6.35f
                 }
                 if (x <= -6.35f) {
                     z = z.coerceIn(-3.15f, 3.15f)
                     x = x.coerceIn(maxPhotoEndX, -6.35f)
                 }
             }
-            // Inside Music Hub / DJ Stage (X > +6.0)
             camX > 6.0f -> {
                 if (x < 6.35f) {
-                    if (audioOpen && abs(z) < 0.92f) {
-                        z = z.coerceIn(-0.92f, 0.92f)
-                    } else {
-                        x = 6.35f
-                    }
+                    if (audioOpen && abs(z) < 0.92f) z = z.coerceIn(-0.92f, 0.92f) else x = 6.35f
                 }
                 if (x >= 6.35f) {
                     z = z.coerceIn(-5.0f, 5.0f)
-                    // Keep player on dance floor in front of elevated DJ stage (X < 13.7)
                     x = x.coerceIn(6.35f, 13.7f)
                 }
             }
-            // Inside Central Lobby
             else -> {
                 if (z < -5.55f) {
                     if (cinemaOpen && abs(x) < 0.92f) x = x.coerceIn(-0.92f, 0.92f) else z = -5.55f
+                }
+                if (z > 5.55f) {
+                    if (docsOpen && abs(x) < 0.92f) x = x.coerceIn(-0.92f, 0.92f) else z = 5.55f
                 }
                 if (x < -5.55f) {
                     if (photosOpen && abs(z) < 0.92f) z = z.coerceIn(-0.92f, 0.92f) else x = -5.55f
@@ -606,19 +728,18 @@ class GalleryRenderer(
     private fun updateCurrentRoomIfChanged(force: Boolean) {
         val detected = when {
             camZ < -6.0f -> RoomType.VIDEOS
-            camX < -6.0f -> if (isCustomRoomActive) RoomType.CUSTOM else RoomType.PHOTOS
+            camZ > 6.0f -> RoomType.DOCUMENTS
+            camX < -6.0f -> RoomType.PHOTOS
             camX > 6.0f -> RoomType.AUDIO
             else -> RoomType.LOBBY
         }
         if (detected != currentRoom || force) {
-            if (detected == RoomType.LOBBY) isCustomRoomActive = false
             currentRoom = detected
             onRoomChanged(detected)
         }
     }
 
     private fun updateSpatialAudio() {
-        // 1. Cinema TV spatial attenuation (TV at 0, -16.3)
         val cDist = hypot(camX - 0f, camZ - (-16.3f))
         val cVol = if (camZ < -6.0f) {
             (1.0f / (1.0f + 0.0085f * cDist * cDist)).coerceIn(0.38f, 1.0f)
@@ -632,7 +753,6 @@ class GalleryRenderer(
             onCinemaAudioFactor(cVol)
         }
 
-        // 2. Music Hub DJ Stage spatial attenuation (Stage at +15.8, 0)
         val mDist = hypot(camX - 15.8f, camZ - 0f)
         val mVol = if (camX > 6.0f) {
             (1.0f / (1.0f + 0.0075f * mDist * mDist)).coerceIn(0.45f, 1.0f)
@@ -658,10 +778,7 @@ class GalleryRenderer(
         drawPlane(0f, 0f, 0f, -90f, 0f, 12f, 12f, fR, fG, fB, floorTexId, 0f, 0.75f)
         drawPlane(0f, 4.6f, 0f, 90f, 0f, 12f, 12f, wR * 0.75f, wG * 0.75f, wB * 0.78f, 0, 0f, 0f)
 
-        // South wall (solid)
-        drawPlane(0f, 2.3f, 6.0f, 0f, 180f, 12f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
-
-        // North Wall (Z = -6.0) -> Cinema Room Doorway
+        // North Wall (Z = -6.0) -> Cinema Room
         drawPlane(-3.65f, 2.3f, -6.0f, 0f, 0f, 4.7f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
         drawPlane(3.65f, 2.3f, -6.0f, 0f, 0f, 4.7f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
         drawPlane(0f, 4.0f, -6.0f, 0f, 0f, 2.6f, 1.2f, wR, wG, wB, 0, 0f, 0.08f)
@@ -670,7 +787,16 @@ class GalleryRenderer(
         drawBox(0f, 3.48f, -5.94f, 2.92f, 0.16f, 0.24f, 0.62f, 0.42f, 1.0f, 0.45f, 0.9f)
         drawPlane(0f, 4.05f, -5.92f, 0f, 0f, 2.2f, 0.92f, 1f, 1f, 1f, signVideosTexId, 0f, 0f, unlit = true)
 
-        // West Wall (X = -6.0) -> Photos Gallery Doorway
+        // South Wall (Z = +6.0) -> Documents Library
+        drawPlane(-3.65f, 2.3f, 6.0f, 0f, 180f, 4.7f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
+        drawPlane(3.65f, 2.3f, 6.0f, 0f, 180f, 4.7f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
+        drawPlane(0f, 4.0f, 6.0f, 0f, 180f, 2.6f, 1.2f, wR, wG, wB, 0, 0f, 0.08f)
+        drawBox(-1.38f, 1.75f, 5.94f, 0.16f, 3.5f, 0.22f, 0.50f, 0.84f, 0.64f, 0.45f, 0.9f)
+        drawBox(1.38f, 1.75f, 5.94f, 0.16f, 3.5f, 0.22f, 0.50f, 0.84f, 0.64f, 0.45f, 0.9f)
+        drawBox(0f, 3.48f, 5.94f, 2.92f, 0.16f, 0.24f, 0.50f, 0.84f, 0.64f, 0.45f, 0.9f)
+        drawPlane(0f, 4.05f, 5.92f, 0f, 180f, 2.2f, 0.92f, 1f, 1f, 1f, signDocsTexId, 0f, 0f, unlit = true)
+
+        // West Wall (X = -6.0) -> Photos Gallery
         drawPlane(-6.0f, 2.3f, -3.65f, 0f, 90f, 4.7f, 4.6f, wR * 0.94f, wG * 0.94f, wB * 0.96f, 0, 0f, 0.08f)
         drawPlane(-6.0f, 2.3f, 3.65f, 0f, 90f, 4.7f, 4.6f, wR * 0.94f, wG * 0.94f, wB * 0.96f, 0, 0f, 0.08f)
         drawPlane(-6.0f, 4.0f, 0f, 0f, 90f, 2.6f, 1.2f, wR * 0.94f, wG * 0.94f, wB * 0.96f, 0, 0f, 0.08f)
@@ -679,7 +805,7 @@ class GalleryRenderer(
         drawBox(-5.94f, 3.48f, 0f, 0.24f, 0.16f, 2.92f, 0.85f, 0.67f, 0.36f, 0.45f, 0.9f)
         drawPlane(-5.92f, 4.05f, 0f, 0f, 90f, 2.2f, 0.92f, 1f, 1f, 1f, signPhotosTexId, 0f, 0f, unlit = true)
 
-        // East Wall (X = +6.0) -> Music Hub (DJ Stage) Doorway
+        // East Wall (X = +6.0) -> Music Hub
         drawPlane(6.0f, 2.3f, -3.65f, 0f, -90f, 4.7f, 4.6f, wR * 0.94f, wG * 0.94f, wB * 0.96f, 0, 0f, 0.08f)
         drawPlane(6.0f, 2.3f, 3.65f, 0f, -90f, 4.7f, 4.6f, wR * 0.94f, wG * 0.94f, wB * 0.96f, 0, 0f, 0.08f)
         drawPlane(6.0f, 4.0f, 0f, 0f, -90f, 2.6f, 1.2f, wR * 0.94f, wG * 0.94f, wB * 0.96f, 0, 0f, 0.08f)
@@ -688,24 +814,40 @@ class GalleryRenderer(
         drawBox(5.94f, 3.48f, 0f, 0.24f, 0.16f, 2.92f, 0.0f, 0.88f, 1.0f, 0.50f, 0.9f)
         drawPlane(5.92f, 4.05f, 0f, 0f, -90f, 2.2f, 0.92f, 1f, 1f, 1f, signAudioTexId, 0f, 0f, unlit = true)
 
-        // Skylight & glowing floor guide lines to all 3 wings
+        // Skylight & glowing floor guide lines to all 4 main wings
         drawPlane(0f, 4.56f, 0f, 90f, 0f, 3.8f, 3.8f, 1f, 0.93f, 0.78f, 0, 0.85f, 0f)
         drawBox(0f, 0.01f, -3.0f, 0.06f, 0.02f, 5.6f, 0.62f, 0.42f, 1.0f, 0.40f, 0.8f)
+        drawBox(0f, 0.01f, 3.0f, 0.06f, 0.02f, 5.6f, 0.50f, 0.84f, 0.64f, 0.40f, 0.8f)
         drawBox(-3.0f, 0.01f, 0f, 5.6f, 0.02f, 0.06f, 0.85f, 0.67f, 0.36f, 0.40f, 0.8f)
         drawBox(3.0f, 0.01f, 0f, 5.6f, 0.02f, 0.06f, 0.0f, 0.88f, 1.0f, 0.45f, 0.8f)
 
-        // Center Lobby pedestal
+        // Center pedestal
         drawBox(0f, 0.45f, -0.4f, 1.1f, 0.9f, 1.1f, 0.16f, 0.17f, 0.22f, 0.05f, 0.6f)
         drawBox(0f, 0.94f, -0.4f, 1.22f, 0.06f, 1.22f, 0.85f, 0.67f, 0.36f, 0.25f, 0.9f)
+
+        // Custom "Others (Mixed)" Room Doors mounted cleanly on Lobby flanking walls!
+        val othersRooms = customFolders.filter { it.category == RoomCategory.OTHERS }
+        val slots = arrayOf(
+            floatArrayOf(-3.8f, -5.94f, 0f, 0f, 1f),
+            floatArrayOf(3.8f, -5.94f, 0f, 0f, 1f),
+            floatArrayOf(-3.8f, 5.94f, 180f, 0f, -1f),
+            floatArrayOf(3.8f, 5.94f, 180f, 0f, -1f),
+            floatArrayOf(-5.94f, -3.8f, 90f, 1f, 0f),
+            floatArrayOf(5.94f, -3.8f, -90f, -1f, 0f)
+        )
+        for (i in 0 until min(othersRooms.size, slots.size)) {
+            val s = slots[i]
+            drawCustomRoomDoor(othersRooms[i], s[0], s[1], s[2], s[3], s[4])
+        }
     }
 
     private fun renderSwingingDoors() {
         drawHingedDoor(-1.3f, -6.0f, cinemaDoorAngle, axisMode = 0, 0.62f, 0.42f, 1.0f)
         drawHingedDoor(-6.0f, -1.3f, photosDoorAngle, axisMode = 1, 0.85f, 0.67f, 0.36f)
         drawHingedDoor(6.0f, -1.3f, audioDoorAngle, axisMode = 2, 0.0f, 0.88f, 1.0f)
+        drawHingedDoor(-1.3f, 6.0f, docsDoorAngle, axisMode = 3, 0.50f, 0.84f, 0.64f)
     }
 
-    // axisMode: 0 = North Cinema Door, 1 = West Photos Door, 2 = East Music Door
     private fun drawHingedDoor(
         hingeX: Float,
         hingeZ: Float,
@@ -728,10 +870,15 @@ class GalleryRenderer(
                 Matrix.translateM(modelMatrix, 0, 0f, 0f, 1.30f)
                 Matrix.scaleM(modelMatrix, 0, 0.13f, 3.38f, 2.56f)
             }
-            else -> {
+            2 -> {
                 Matrix.rotateM(modelMatrix, 0, angleDeg, 0f, 1f, 0f)
                 Matrix.translateM(modelMatrix, 0, 0f, 0f, 1.30f)
                 Matrix.scaleM(modelMatrix, 0, 0.13f, 3.38f, 2.56f)
+            }
+            else -> {
+                Matrix.rotateM(modelMatrix, 0, -angleDeg, 0f, 1f, 0f)
+                Matrix.translateM(modelMatrix, 0, 1.30f, 0f, 0f)
+                Matrix.scaleM(modelMatrix, 0, 2.56f, 3.38f, 0.13f)
             }
         }
         Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
@@ -744,7 +891,6 @@ class GalleryRenderer(
         GLES20.glUniform1f(litShader.uUseTexture, 0f)
         unitBox.drawLit(litShader)
 
-        // Glowing door handle strip
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.translateM(modelMatrix, 0, hingeX, 1.55f, hingeZ)
         when (axisMode) {
@@ -758,10 +904,15 @@ class GalleryRenderer(
                 Matrix.translateM(modelMatrix, 0, 0f, 0f, 2.25f)
                 Matrix.scaleM(modelMatrix, 0, 0.22f, 0.65f, 0.08f)
             }
-            else -> {
+            2 -> {
                 Matrix.rotateM(modelMatrix, 0, angleDeg, 0f, 1f, 0f)
                 Matrix.translateM(modelMatrix, 0, 0f, 0f, 2.25f)
                 Matrix.scaleM(modelMatrix, 0, 0.22f, 0.65f, 0.08f)
+            }
+            else -> {
+                Matrix.rotateM(modelMatrix, 0, -angleDeg, 0f, 1f, 0f)
+                Matrix.translateM(modelMatrix, 0, 2.25f, 0f, 0f)
+                Matrix.scaleM(modelMatrix, 0, 0.08f, 0.65f, 0.22f)
             }
         }
         Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
@@ -775,12 +926,73 @@ class GalleryRenderer(
         unitBox.drawLit(litShader)
     }
 
+    // Draws a glowing 3D Custom Room Door with its live Nameplate inside any Parent Room!
+    private fun drawCustomRoomDoor(
+        folder: CustomRoomFolder,
+        x: Float,
+        z: Float,
+        rotY: Float,
+        nx: Float,
+        nz: Float
+    ) {
+        activeDoorPlacements.add(DoorPlacement(folder, x, z, rotY, nx, nz))
+
+        val accent = folder.category.accentColor
+        val ar = Color.red(accent) / 255f
+        val ag = Color.green(accent) / 255f
+        val ab = Color.blue(accent) / 255f
+
+        val doorW = 1.95f
+        val doorH = 2.95f
+        val facingZ = abs(nz) > 0.5f
+
+        // Door frame & dark architectural door leaf
+        if (facingZ) {
+            drawBox(x - doorW * 0.52f, doorH * 0.5f, z + nz * 0.05f, 0.14f, doorH + 0.1f, 0.18f, ar, ag, ab, 0.55f, 0.9f)
+            drawBox(x + doorW * 0.52f, doorH * 0.5f, z + nz * 0.05f, 0.14f, doorH + 0.1f, 0.18f, ar, ag, ab, 0.55f, 0.9f)
+            drawBox(x, doorH + 0.05f, z + nz * 0.05f, doorW + 0.24f, 0.14f, 0.20f, ar, ag, ab, 0.55f, 0.9f)
+            drawBox(x, doorH * 0.5f, z + nz * 0.02f, doorW - 0.06f, doorH - 0.04f, 0.10f, 0.11f, 0.12f, 0.17f, 0.08f, 0.75f)
+            drawBox(x + doorW * 0.34f, 1.38f, z + nz * 0.09f, 0.06f, 0.52f, 0.08f, ar, ag, ab, 0.85f, 0.95f)
+        } else {
+            drawBox(x + nx * 0.05f, doorH * 0.5f, z - doorW * 0.52f, 0.18f, doorH + 0.1f, 0.14f, ar, ag, ab, 0.55f, 0.9f)
+            drawBox(x + nx * 0.05f, doorH * 0.5f, z + doorW * 0.52f, 0.18f, doorH + 0.1f, 0.14f, ar, ag, ab, 0.55f, 0.9f)
+            drawBox(x + nx * 0.05f, doorH + 0.05f, z, 0.20f, 0.14f, doorW + 0.24f, ar, ag, ab, 0.55f, 0.9f)
+            drawBox(x + nx * 0.02f, doorH * 0.5f, z, 0.10f, doorH - 0.04f, doorW - 0.06f, 0.11f, 0.12f, 0.17f, 0.08f, 0.75f)
+            drawBox(x + nx * 0.09f, 1.38f, z + doorW * 0.34f, 0.08f, 0.52f, 0.06f, ar, ag, ab, 0.85f, 0.95f)
+        }
+
+        // Sharp unlit nameplate above the door showing the user's Folder Name!
+        val signTex = getOrCreateCustomDoorSign(folder)
+        drawPlane(
+            x + nx * 0.10f, doorH + 0.58f, z + nz * 0.10f,
+            0f, rotY, 1.85f, 0.76f,
+            1f, 1f, 1f, signTex, 0f, 0f, unlit = true
+        )
+    }
+
+    private fun getOrCreateCustomDoorSign(folder: CustomRoomFolder): Int {
+        val key = "${folder.id}_${folder.name}_${folder.items.size}_${folder.category.name}"
+        doorSignTextures[key]?.let { return it }
+        val subtitle = "${folder.category.label} · ${folder.items.size} file${if (folder.items.size == 1) "" else "s"}"
+        val bmp = createSignBitmap(folder.name.take(18), subtitle, folder.category.accentColor)
+        val texId = uploadBitmapTexture(bmp, repeat = false)
+        bmp.recycle()
+        doorSignTextures[key] = texId
+        return texId
+    }
+
     private fun renderPhotosRoom() {
-        val list = getActiveGalleryList()
+        val list = getActivePhotoList()
         val spacing = 4.4f
         val halfW = 3.7f
         val wallH = 4.6f
         val pairs = max(10, (list.size + 1) / 2)
+        val startX = photosFirstFrameX()
+
+        val isMixed = activeCustomFolder?.category == RoomCategory.OTHERS
+        val accentR = if (isMixed) 1.0f else 0.85f
+        val accentG = if (isMixed) 0.62f else 0.67f
+        val accentB = if (isMixed) 0.42f else 0.36f
 
         val wR = lerp(0.11f, 0.91f, currentDay)
         val wG = lerp(0.12f, 0.88f, currentDay)
@@ -789,7 +1001,6 @@ class GalleryRenderer(
         val fG = lerp(0.25f, 0.80f, currentDay)
         val fB = lerp(0.30f, 0.72f, currentDay)
 
-        // Long infinite-perspective sliding corridor ahead of camera (dissolves naturally into mist!)
         val maxX = -6.0f
         val minX = min(-62f, camX - 52f)
         val actualLen = maxX - minX
@@ -800,32 +1011,48 @@ class GalleryRenderer(
         drawPlane(midX, wallH * 0.5f, -halfW, 0f, 0f, actualLen, wallH, wR, wG, wB, 0, 0f, 0.06f)
         drawPlane(midX, wallH * 0.5f, halfW, 0f, 180f, actualLen, wallH, wR, wG, wB, 0, 0f, 0.06f)
 
-        // Ceiling skylight strip & floor gold guide line converging smoothly to vanishing point
         drawPlane(midX, wallH - 0.03f, 0f, 90f, 0f, actualLen, 1.3f, 1f, 0.94f, 0.82f, 0, lerp(0.45f, 0.95f, currentDay), 0f)
-        drawBox(midX, 0.01f, 0f, actualLen, 0.02f, 0.05f, 0.85f, 0.67f, 0.36f, 0.30f, 0.8f)
+        drawBox(midX, 0.01f, 0f, actualLen, 0.02f, 0.05f, accentR, accentG, accentB, 0.30f, 0.8f)
 
-        // East entrance wall (X = -6.0) with doorway back to Lobby
-        drawPlane(-6.0f, 2.3f, -2.5f, 0f, -90f, 2.4f, 4.6f, wR, wG, wB, 0, 0f, 0.06f)
-        drawPlane(-6.0f, 2.3f, 2.5f, 0f, -90f, 2.4f, 4.6f, wR, wG, wB, 0, 0f, 0.06f)
-        drawPlane(-6.0f, 4.0f, 0f, 0f, -90f, 2.6f, 1.2f, wR, wG, wB, 0, 0f, 0.06f)
+        // East entrance wall (X = -6.0)
+        if (activeCustomFolder != null) {
+            drawPlane(-6.0f, 2.3f, 0f, 0f, -90f, halfW * 2f, wallH, wR, wG, wB, 0, 0f, 0.06f)
+            drawExitDoorVisual(-5.96f, 0f, -90f, -1f, 0f, accentR, accentG, accentB)
+        } else {
+            drawPlane(-6.0f, 2.3f, -2.5f, 0f, -90f, 2.4f, 4.6f, wR, wG, wB, 0, 0f, 0.06f)
+            drawPlane(-6.0f, 2.3f, 2.5f, 0f, -90f, 2.4f, 4.6f, wR, wG, wB, 0, 0f, 0.06f)
+            drawPlane(-6.0f, 4.0f, 0f, 0f, -90f, 2.6f, 1.2f, wR, wG, wB, 0, 0f, 0.06f)
 
-        // Render sliding window of frames (wider look-ahead so distant frames visibly shrink into perspective!)
-        val centerPair = max(0, ((-camX - 9.0f) / spacing).toInt())
-        val minPair = max(0, centerPair - 3)
-        val maxPair = min(pairs - 1, centerPair + 6)
-        for (p in minPair..maxPair) {
-            val xPos = -(9.0f + p * spacing)
-            val northIdx = p * 2
-            val southIdx = p * 2 + 1
-            if (northIdx < list.size) {
-                drawFramedPhoto(list[northIdx], xPos, 1.95f, -halfW + 0.04f, 0f)
-            }
-            if (southIdx < list.size) {
-                drawFramedPhoto(list[southIdx], xPos, 1.95f, halfW - 0.04f, 180f)
+            // Spawn user's Custom Photos Room Doors right in the Photos Foyer!
+            val photoFolders = customFolders.filter { it.category == RoomCategory.PHOTOS }
+            for (i in photoFolders.indices) {
+                val fp = i / 2
+                val isSouth = (i % 2 == 1)
+                val dx = -(8.2f + fp * 3.4f)
+                val dz = if (isSouth) halfW - 0.04f else -halfW + 0.04f
+                val rY = if (isSouth) 180f else 0f
+                val nz = if (isSouth) -1f else 1f
+                drawCustomRoomDoor(photoFolders[i], dx, dz, rY, 0f, nz)
             }
         }
 
-        // Soft dreamy atmospheric horizon blur veil ahead in the corridor
+        // Sliding window of framed photos
+        val centerPair = max(0, ((startX - camX) / spacing).toInt())
+        val minPair = max(0, centerPair - 3)
+        val maxPair = min(pairs - 1, centerPair + 6)
+        for (p in minPair..maxPair) {
+            val xPos = startX - p * spacing
+            val northIdx = p * 2
+            val southIdx = p * 2 + 1
+            if (northIdx < list.size) {
+                drawFramedPhoto(list[northIdx], xPos, 1.95f, -halfW + 0.04f, 0f, accentR, accentG, accentB)
+            }
+            if (southIdx < list.size) {
+                drawFramedPhoto(list[southIdx], xPos, 1.95f, halfW - 0.04f, 180f, accentR, accentG, accentB)
+            }
+        }
+
+        // Dreamy horizon mist ahead
         val fogR = lerp(0.042f, 0.90f, currentDay)
         val fogG = lerp(0.046f, 0.87f, currentDay)
         val fogB = lerp(0.072f, 0.81f, currentDay)
@@ -837,39 +1064,126 @@ class GalleryRenderer(
         GLES20.glDepthMask(true)
         GLES20.glDisable(GLES20.GL_BLEND)
 
-        // Keep generous cache above active window so visible photos NEVER flicker or vanish!
         if (loadedTextures.size > 48) {
             evictOldestTextures(36)
         }
     }
 
-    private fun drawFramedPhoto(item: MediaItem, x: Float, y: Float, z: Float, rotY: Float) {
-        val texId = getOrRequestTexture(item)
-        val aspect = (textureAspects[item.id] ?: item.aspectRatio).coerceIn(0.40f, 2.55f)
+    // ==================== 4TH MAIN WING: DOCUMENTS LIBRARY (SOUTH +Z) ====================
+    private fun renderDocumentsRoom() {
+        val list = getActiveDocumentList()
+        val spacing = 4.4f
+        val halfW = 3.7f
+        val wallH = 4.6f
+        val pairs = max(8, (list.size + 1) / 2)
+        val startZ = docsFirstFrameZ()
 
-        val maxW = 2.85f
-        val maxH = 2.05f
-        val pw: Float
-        val ph: Float
-        if (aspect >= maxW / maxH) {
-            pw = maxW
-            ph = maxW / aspect
+        val wR = lerp(0.09f, 0.90f, currentDay)
+        val wG = lerp(0.12f, 0.89f, currentDay)
+        val wB = lerp(0.11f, 0.84f, currentDay)
+        val fR = lerp(0.19f, 0.82f, currentDay)
+        val fG = lerp(0.24f, 0.80f, currentDay)
+        val fB = lerp(0.22f, 0.74f, currentDay)
+
+        val minZ = 6.0f
+        val maxZ = max(62f, camZ + 52f)
+        val actualLen = maxZ - minZ
+        val midZ = (minZ + maxZ) * 0.5f
+
+        drawPlane(0f, 0f, midZ, -90f, 0f, halfW * 2f, actualLen, fR, fG, fB, floorTexId, 0f, 0.75f)
+        drawPlane(0f, wallH, midZ, 90f, 0f, halfW * 2f, actualLen, wR * 0.75f, wG * 0.75f, wB * 0.78f, 0, 0f, 0f)
+        drawPlane(-halfW, wallH * 0.5f, midZ, 0f, 90f, actualLen, wallH, wR, wG, wB, 0, 0f, 0.06f)
+        drawPlane(halfW, wallH * 0.5f, midZ, 0f, -90f, actualLen, wallH, wR, wG, wB, 0, 0f, 0.06f)
+
+        drawPlane(0f, wallH - 0.03f, midZ, 90f, 0f, 1.3f, actualLen, 0.85f, 1.0f, 0.92f, 0, lerp(0.45f, 0.95f, currentDay), 0f)
+        drawBox(0f, 0.01f, midZ, 0.05f, 0.02f, actualLen, 0.50f, 0.84f, 0.64f, 0.35f, 0.8f)
+
+        // North entrance wall (Z = +6.0)
+        if (activeCustomFolder != null) {
+            drawPlane(0f, 2.3f, 6.0f, 0f, 0f, halfW * 2f, wallH, wR, wG, wB, 0, 0f, 0.06f)
+            drawExitDoorVisual(0f, 6.04f, 0f, 0f, 1f, 0.50f, 0.84f, 0.64f)
         } else {
-            ph = maxH
-            pw = maxH * aspect
+            drawPlane(-2.5f, 2.3f, 6.0f, 0f, 0f, 2.4f, 4.6f, wR, wG, wB, 0, 0f, 0.06f)
+            drawPlane(2.5f, 2.3f, 6.0f, 0f, 0f, 2.4f, 4.6f, wR, wG, wB, 0, 0f, 0.06f)
+            drawPlane(0f, 4.0f, 6.0f, 0f, 0f, 2.6f, 1.2f, wR, wG, wB, 0, 0f, 0.06f)
+
+            // Spawn user's Custom Documents Room Doors in the Library Foyer!
+            val docFolders = customFolders.filter { it.category == RoomCategory.DOCUMENTS }
+            for (i in docFolders.indices) {
+                val fp = i / 2
+                val isEast = (i % 2 == 1)
+                val dz = 8.2f + fp * 3.4f
+                val dx = if (isEast) halfW - 0.04f else -halfW + 0.04f
+                val rY = if (isEast) -90f else 90f
+                val nx = if (isEast) -1f else 1f
+                drawCustomRoomDoor(docFolders[i], dx, dz, rY, nx, 0f)
+            }
         }
 
-        val border = 0.13f
-        val matPad = 0.055f
+        // Framed Documents along West (-halfW) & East (+halfW) walls
+        val centerPair = max(0, ((camZ - startZ) / spacing).toInt())
+        val minPair = max(0, centerPair - 3)
+        val maxPair = min(pairs - 1, centerPair + 6)
+        for (p in minPair..maxPair) {
+            val zPos = startZ + p * spacing
+            val westIdx = p * 2
+            val eastIdx = p * 2 + 1
+            if (westIdx < list.size) {
+                drawFramedDoc(list[westIdx], -halfW + 0.04f, 1.95f, zPos, 90f)
+            }
+            if (eastIdx < list.size) {
+                drawFramedDoc(list[eastIdx], halfW - 0.04f, 1.95f, zPos, -90f)
+            }
+        }
+
+        // Dreamy horizon mist ahead (+Z)
+        val fogR = lerp(0.042f, 0.90f, currentDay)
+        val fogG = lerp(0.046f, 0.87f, currentDay)
+        val fogB = lerp(0.072f, 0.81f, currentDay)
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glDepthMask(false)
+        drawMistPlane(0f, 2.3f, camZ + 24f, 180f, halfW * 2.2f, wallH * 1.1f, fogR, fogG, fogB, 0.42f)
+        drawMistPlane(0f, 2.3f, camZ + 31f, 180f, halfW * 2.2f, wallH * 1.1f, fogR, fogG, fogB, 0.82f)
+        GLES20.glDepthMask(true)
+        GLES20.glDisable(GLES20.GL_BLEND)
+
+        if (loadedTextures.size > 48) {
+            evictOldestTextures(36)
+        }
+    }
+
+    private fun drawExitDoorVisual(x: Float, z: Float, rotY: Float, nx: Float, nz: Float, r: Float, g: Float, b: Float) {
+        val facingZ = abs(nz) > 0.5f
+        if (facingZ) {
+            drawBox(x, 1.50f, z + nz * 0.03f, 2.1f, 3.0f, 0.12f, 0.12f, 0.13f, 0.18f, 0.08f, 0.7f)
+            drawBox(x, 3.05f, z + nz * 0.05f, 2.3f, 0.14f, 0.18f, r, g, b, 0.65f, 0.9f)
+        } else {
+            drawBox(x + nx * 0.03f, 1.50f, z, 0.12f, 3.0f, 2.1f, 0.12f, 0.13f, 0.18f, 0.08f, 0.7f)
+            drawBox(x + nx * 0.05f, 3.05f, z, 0.18f, 0.14f, 2.3f, r, g, b, 0.65f, 0.9f)
+        }
+    }
+
+    private fun drawFramedPhoto(
+        item: MediaItem,
+        x: Float, y: Float, z: Float, rotY: Float,
+        frR: Float, frG: Float, frB: Float
+    ) {
+        val texId = getOrRequestTexture(item)
+        val aspect = (textureAspects[item.id] ?: item.aspectRatio).coerceIn(0.40f, 2.55f)
+        val maxW = 2.85f; val maxH = 2.05f
+        val pw: Float; val ph: Float
+        if (aspect >= maxW / maxH) { pw = maxW; ph = maxW / aspect } else { ph = maxH; pw = maxH * aspect }
+
+        val border = 0.13f; val matPad = 0.055f
         val nz = if (rotY == 0f) 1f else -1f
 
-        drawBox(x, y, z + nz * 0.04f, pw + border * 2f, ph + border * 2f, 0.08f, 0.78f, 0.61f, 0.32f, 0.10f, 0.9f)
+        drawBox(x, y, z + nz * 0.04f, pw + border * 2f, ph + border * 2f, 0.08f, frR, frG, frB, 0.10f, 0.9f)
         drawBox(x, y, z + nz * 0.06f, pw + matPad * 2f, ph + matPad * 2f, 0.06f, 0.94f, 0.92f, 0.87f, 0.04f, 0.05f)
         drawBox(x, y + ph * 0.5f + 0.44f, z + nz * 0.25f, 0.55f, 0.07f, 0.10f, 0.14f, 0.15f, 0.18f, 0.08f, 0.7f)
         drawBox(x, y + ph * 0.5f + 0.39f, z + nz * 0.28f, 0.18f, 0.04f, 0.06f, 1.0f, 0.88f, 0.65f, 0.95f, 0f)
 
         if (texId != 0) {
-            // TRUE-COLOR UNLIT PHOTO RENDERING: 100% sharp text, zero overexposure from Day/Night lights!
             val tone = lerp(0.96f, 0.98f, currentDay)
             drawPlane(x, y, z + nz * 0.098f, 0f, rotY, pw, ph, tone, tone, tone, texId, 0f, 0f, unlit = true)
         } else {
@@ -877,7 +1191,29 @@ class GalleryRenderer(
         }
     }
 
+    private fun drawFramedDoc(item: MediaItem, x: Float, y: Float, z: Float, rotY: Float) {
+        val texId = getOrRequestTexture(item)
+        val aspect = (textureAspects[item.id] ?: item.aspectRatio).coerceIn(0.55f, 1.6f)
+        val maxW = 2.15f; val maxH = 2.15f
+        val pw: Float; val ph: Float
+        if (aspect >= 1f) { pw = maxW; ph = maxW / aspect } else { ph = maxH; pw = maxH * aspect }
+
+        val border = 0.12f
+        val nx = if (rotY > 0f) 1f else -1f
+
+        drawBox(x + nx * 0.04f, y, z, 0.08f, ph + border * 2f, pw + border * 2f, 0.32f, 0.58f, 0.45f, 0.14f, 0.9f)
+        drawBox(x + nx * 0.06f, y, z, 0.06f, ph + 0.08f, pw + 0.08f, 0.95f, 0.94f, 0.90f, 0.04f, 0.05f)
+        drawBox(x + nx * 0.25f, y + ph * 0.5f + 0.42f, z, 0.10f, 0.07f, 0.55f, 0.14f, 0.16f, 0.18f, 0.08f, 0.7f)
+
+        if (texId != 0) {
+            drawPlane(x + nx * 0.098f, y, z, 0f, rotY, pw, ph, 0.98f, 0.98f, 0.98f, texId, 0f, 0f, unlit = true)
+        } else {
+            drawPlane(x + nx * 0.098f, y, z, 0f, rotY, pw, ph, 0.18f, 0.22f, 0.20f, 0, 0.15f, 0f)
+        }
+    }
+
     private fun renderCinemaRoom() {
+        val activeVids = getActiveVideoList()
         val wR = lerp(0.065f, 0.84f, currentDay)
         val wG = lerp(0.070f, 0.81f, currentDay)
         val wB = lerp(0.105f, 0.76f, currentDay)
@@ -891,9 +1227,29 @@ class GalleryRenderer(
         drawPlane(0f, 2.3f, -16.5f, 0f, 0f, 11f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
         drawPlane(-5.5f, 2.3f, -11.25f, 0f, 90f, 10.5f, 4.6f, wR * 0.92f, wG * 0.92f, wB * 0.95f, 0, 0f, 0.08f)
         drawPlane(5.5f, 2.3f, -11.25f, 0f, -90f, 10.5f, 4.6f, wR * 0.92f, wG * 0.92f, wB * 0.95f, 0, 0f, 0.08f)
-        drawPlane(-3.4f, 2.3f, -6.0f, 0f, 180f, 4.2f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
-        drawPlane(3.4f, 2.3f, -6.0f, 0f, 180f, 4.2f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
-        drawPlane(0f, 4.0f, -6.0f, 0f, 180f, 2.6f, 1.2f, wR, wG, wB, 0, 0f, 0.08f)
+
+        if (activeCustomFolder != null) {
+            drawPlane(0f, 2.3f, -6.0f, 0f, 180f, 11f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
+            drawExitDoorVisual(0f, -6.04f, 180f, 0f, -1f, 0.62f, 0.42f, 1.0f)
+        } else {
+            drawPlane(-3.4f, 2.3f, -6.0f, 0f, 180f, 4.2f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
+            drawPlane(3.4f, 2.3f, -6.0f, 0f, 180f, 4.2f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
+            drawPlane(0f, 4.0f, -6.0f, 0f, 180f, 2.6f, 1.2f, wR, wG, wB, 0, 0f, 0.08f)
+
+            // Spawn user's Custom Video Room Doors along the Cinema East (right) wall!
+            val vidFolders = customFolders.filter { it.category == RoomCategory.VIDEOS }
+            val slots = arrayOf(
+                floatArrayOf(5.46f, -8.5f, -90f, -1f, 0f),
+                floatArrayOf(5.46f, -11.3f, -90f, -1f, 0f),
+                floatArrayOf(5.46f, -14.1f, -90f, -1f, 0f),
+                floatArrayOf(-3.4f, -6.04f, 180f, 0f, -1f),
+                floatArrayOf(3.4f, -6.04f, 180f, 0f, -1f)
+            )
+            for (i in 0 until min(vidFolders.size, slots.size)) {
+                val s = slots[i]
+                drawCustomRoomDoor(vidFolders[i], s[0], s[1], s[2], s[3], s[4])
+            }
+        }
 
         val energy = if (videoPlaying) cinemaVisualEnergy else 0.08f
         val rgbR = 0.55f + 0.45f * sin(animTime * (1.1f + energy * 1.6f))
@@ -905,7 +1261,7 @@ class GalleryRenderer(
 
         drawBox(0f, 0.015f, -11.2f, 4.4f, 0.03f, 3.8f, 0.14f, 0.11f, 0.19f, 0.04f, 0.05f)
 
-        // Left wall round bulbs (OFF in Night, BRIGHT ON in Day)
+        // Left wall round bulbs
         val bulbZs = floatArrayOf(-8.6f, -11.4f, -14.2f)
         for (bz in bulbZs) {
             drawBox(-5.45f, 2.75f, bz, 0.08f, 0.30f, 0.14f, 0.78f, 0.61f, 0.32f, 0.1f, 0.9f)
@@ -920,7 +1276,6 @@ class GalleryRenderer(
         drawCinemaSofa()
         drawCoffeeTable()
 
-        // Media console & volume-reactive 3D RGB Speakers
         drawBox(0f, 0.36f, -15.85f, 5.4f, 0.72f, 0.80f, 0.12f, 0.11f, 0.14f, 0.04f, 0.6f)
         drawBox(0f, 0.74f, -15.85f, 5.5f, 0.04f, 0.86f, 0.82f, 0.65f, 0.35f, 0.22f, 0.9f)
         drawBox(0f, 0.84f, -15.65f, 2.4f, 0.13f, 0.20f, 0.08f, 0.08f, 0.10f, 0.08f, 0.85f)
@@ -929,27 +1284,17 @@ class GalleryRenderer(
         drawProRgbTowerSpeaker(-3.75f, -15.75f, rgbR, rgbG, rgbB, energy, rotY = 0f)
         drawProRgbTowerSpeaker(3.75f, -15.75f, rgbB, rgbR, rgbG, energy, rotY = 0f)
 
-        // Giant 3D TV Screen with exact aspect ratio
-        val tvMaxW = 5.8f
-        val tvMaxH = 3.26f
-        val tvY = 2.52f
-        val tvZ = -16.28f
+        val tvMaxW = 5.8f; val tvMaxH = 3.26f; val tvY = 2.52f; val tvZ = -16.28f
         drawBox(0f, tvY, tvZ - 0.07f, tvMaxW + 0.24f, tvMaxH + 0.24f, 0.14f, 0.05f, 0.05f, 0.07f, 0.04f, 0.9f)
         drawPlane(0f, tvY, tvZ + 0.005f, 0f, 0f, tvMaxW, tvMaxH, 0.025f, 0.025f, 0.035f, 0, 0.04f, 0.25f)
 
-        val activeVid = videos.getOrNull(currentVideoIndex)
+        val activeVid = activeVids.getOrNull(currentVideoIndex)
         val vAspect = (if (videoPlaying) currentVideoAspect else (activeVid?.let { textureAspects[it.id] ?: it.aspectRatio } ?: (16f / 9f)))
             .coerceIn(0.40f, 2.55f)
+        val drawW: Float; val drawH: Float
+        if (vAspect >= tvMaxW / tvMaxH) { drawW = tvMaxW; drawH = tvMaxW / vAspect } else { drawH = tvMaxH; drawW = tvMaxH * vAspect }
 
-        val drawW: Float
-        val drawH: Float
-        if (vAspect >= tvMaxW / tvMaxH) {
-            drawW = tvMaxW; drawH = tvMaxW / vAspect
-        } else {
-            drawH = tvMaxH; drawW = tvMaxH * vAspect
-        }
-
-        if (videoPlaying && videoTexId != 0 && videos.isNotEmpty()) {
+        if (videoPlaying && videoTexId != 0 && activeVids.isNotEmpty()) {
             videoShader.use()
             Matrix.setIdentityM(modelMatrix, 0)
             Matrix.translateM(modelMatrix, 0, 0f, tvY, tvZ + 0.022f)
@@ -968,7 +1313,6 @@ class GalleryRenderer(
             drawPlane(0f, tvY, tvZ + 0.022f, 0f, 0f, pW, pH, 1f, 1f, 1f, if (posterTex != 0) posterTex else signVideosTexId, 0f, 0f, unlit = true)
         }
 
-        // Additive Light Effects
         GLES20.glEnable(GLES20.GL_BLEND)
         GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE)
         GLES20.glDepthMask(false)
@@ -999,7 +1343,6 @@ class GalleryRenderer(
         GLES20.glDisable(GLES20.GL_BLEND)
     }
 
-    // ==================== FULL 3D MUSIC HUB / DJ STAGE ====================
     private fun renderAudioRoom() {
         val wR = lerp(0.055f, 0.78f, currentDay)
         val wG = lerp(0.055f, 0.76f, currentDay)
@@ -1014,29 +1357,41 @@ class GalleryRenderer(
         val rgbG = 0.45f + 0.45f * sin(animTime * (1.6f + energy * 1.8f) + 2.1f)
         val rgbB = 0.65f + 0.35f * sin(animTime * (1.6f + energy * 1.8f) + 4.2f)
 
-        // Room Shell: X in [6.0, 18.0] (12m deep, center X = 12.0), Z in [-5.5, 5.5] (11m wide)
         drawPlane(12.0f, 0f, 0f, -90f, 0f, 12f, 11f, fR, fG, fB, floorTexId, 0f, 0.85f)
         drawPlane(12.0f, 4.6f, 0f, 90f, 0f, 12f, 11f, wR * 0.65f, wG * 0.65f, wB * 0.75f, 0, 0f, 0f)
-        // East (Stage back) wall, North & South walls
         drawPlane(18.0f, 2.3f, 0f, 0f, -90f, 11f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
         drawPlane(12.0f, 2.3f, -5.5f, 0f, 0f, 12f, 4.6f, wR * 0.92f, wG * 0.92f, wB * 0.96f, 0, 0f, 0.08f)
         drawPlane(12.0f, 2.3f, 5.5f, 0f, 180f, 12f, 4.6f, wR * 0.92f, wG * 0.92f, wB * 0.96f, 0, 0f, 0.08f)
-        // West entrance wall (X = 6.0, facing +X) with matching 2.6m doorway opening
-        drawPlane(6.0f, 2.3f, -3.4f, 0f, 90f, 4.2f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
-        drawPlane(6.0f, 2.3f, 3.4f, 0f, 90f, 4.2f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
-        drawPlane(6.0f, 4.0f, 0f, 0f, 90f, 2.6f, 1.2f, wR, wG, wB, 0, 0f, 0.08f)
 
-        // Club Neon Wall Strips & Glowing Dance Floor Grid Borders
+        if (activeCustomFolder != null) {
+            drawPlane(6.0f, 2.3f, 0f, 0f, 90f, 11f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
+            drawExitDoorVisual(6.04f, 0f, 90f, 1f, 0f, 0.0f, 0.88f, 1.0f)
+        } else {
+            drawPlane(6.0f, 2.3f, -3.4f, 0f, 90f, 4.2f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
+            drawPlane(6.0f, 2.3f, 3.4f, 0f, 90f, 4.2f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
+            drawPlane(6.0f, 4.0f, 0f, 0f, 90f, 2.6f, 1.2f, wR, wG, wB, 0, 0f, 0.08f)
+
+            // Spawn user's Custom Audio Room Doors along Music Hub North & South walls!
+            val audioFolders = customFolders.filter { it.category == RoomCategory.AUDIO }
+            val slots = arrayOf(
+                floatArrayOf(8.5f, -5.46f, 0f, 0f, 1f),
+                floatArrayOf(8.5f, 5.46f, 180f, 0f, -1f),
+                floatArrayOf(11.6f, -5.46f, 0f, 0f, 1f),
+                floatArrayOf(11.6f, 5.46f, 180f, 0f, -1f)
+            )
+            for (i in 0 until min(audioFolders.size, slots.size)) {
+                val s = slots[i]
+                drawCustomRoomDoor(audioFolders[i], s[0], s[1], s[2], s[3], s[4])
+            }
+        }
+
         val stripEm = 0.25f + energy * 0.95f
         drawBox(12.0f, 4.10f, -5.42f, 10.8f, 0.08f, 0.06f, rgbR, rgbG, rgbB, stripEm, 0f)
         drawBox(12.0f, 4.10f, 5.42f, 10.8f, 0.08f, 0.06f, rgbB, rgbR, rgbG, stripEm, 0f)
         drawBox(10.5f, 0.015f, -3.2f, 6.4f, 0.02f, 0.07f, 0.0f, 0.90f, 1.0f, 0.35f + beat * 0.85f, 0.8f)
         drawBox(10.5f, 0.015f, 3.2f, 6.4f, 0.02f, 0.07f, 1.0f, 0.25f, 0.85f, 0.35f + beat * 0.85f, 0.8f)
 
-        // 1. SPINNING MULTI-COLOR DISCO BALL ("uper color wala gola")
-        val ballX = 11.4f
-        val ballY = 3.72f
-        val ballZ = 0f
+        val ballX = 11.4f; val ballY = 3.72f; val ballZ = 0f
         drawCylY(ballX, 4.22f, ballZ, 0.06f, 0.78f, 0.75f, 0.75f, 0.82f, 0.1f, 0.95f)
         drawSphere(
             ballX, ballY, ballZ, 0.92f,
@@ -1044,13 +1399,10 @@ class GalleryRenderer(
             discoTexId, 0.35f + energy * 0.85f, 1.0f, animTime * (38f + energy * 45f)
         )
 
-        // 2. ELEVATED CONCERT DJ STAGE (X = 14.3 .. 17.9)
         drawBox(16.1f, 0.28f, 0f, 3.6f, 0.56f, 9.6f, 0.09f, 0.09f, 0.13f, 0.04f, 0.75f)
-        // Glowing neon stage front edge + stage steps
         drawBox(14.28f, 0.55f, 0f, 0.08f, 0.07f, 9.6f, rgbR, rgbG, rgbB, 0.40f + beat * 1.1f, 0f)
         drawBox(14.05f, 0.14f, 0f, 0.50f, 0.28f, 3.2f, 0.13f, 0.13f, 0.17f, 0.05f, 0.7f)
 
-        // Overhead Stage Truss Arch with 5 colored concert lights
         drawCylY(14.6f, 2.5f, -4.3f, 0.16f, 4.0f, 0.28f, 0.30f, 0.36f, 0.06f, 0.9f)
         drawCylY(14.6f, 2.5f, 4.3f, 0.16f, 4.0f, 0.28f, 0.30f, 0.36f, 0.06f, 0.9f)
         drawBox(14.6f, 4.35f, 0f, 0.20f, 0.18f, 8.8f, 0.26f, 0.28f, 0.34f, 0.06f, 0.9f)
@@ -1062,25 +1414,20 @@ class GalleryRenderer(
             drawCylY(14.6f, 4.18f, spotZs[i], 0.22f, 0.20f, sr, sg, sb, 0.35f + energy * 1.0f, 0.9f)
         }
 
-        // 3. PRO DJ BOOTH CONSOLE (X = 15.25, Y = 0.56..1.72, facing -X toward dance floor)
         drawBox(15.25f, 1.06f, 0f, 1.10f, 1.00f, 3.40f, 0.08f, 0.08f, 0.11f, 0.06f, 0.85f)
-        // Front illuminated DJ LED panel
         drawBox(14.69f, 1.06f, 0f, 0.04f, 0.82f, 3.10f, rgbR, rgbG, rgbB, 0.30f + beat * 1.15f, 0.2f)
-        // Dual Spinning DJ Turntables / Jog Wheels on top of booth
         val spinGlow = 0.25f + energy * 1.0f
         for (tz in listOf(-0.98f, 0.98f)) {
             drawCylY(15.25f, 1.59f, tz, 0.64f, 0.06f, 0.16f, 0.17f, 0.22f, 0.08f, 0.95f)
             drawCylY(15.25f, 1.62f, tz, 0.52f, 0.03f, rgbB, rgbG, rgbR, spinGlow, 0.9f)
             drawCylY(15.25f, 1.64f, tz, 0.18f, 0.03f, 0.90f, 0.72f, 0.38f, 0.25f, 0.95f)
         }
-        // Center DJ Mixer Fader Deck & Glowing Performance Pads
         drawBox(15.25f, 1.60f, 0f, 0.62f, 0.07f, 0.86f, 0.12f, 0.12f, 0.16f, 0.08f, 0.8f)
         for (pz in listOf(-0.28f, -0.10f, 0.10f, 0.28f)) {
             drawBox(15.08f, 1.65f, pz, 0.12f, 0.03f, 0.12f, 0.0f, 0.95f, 1.0f, 0.35f + beat * 0.9f, 0f)
             drawBox(15.36f, 1.65f, pz, 0.12f, 0.03f, 0.12f, 1.0f, 0.22f, 0.78f, 0.35f + beat * 0.9f, 0f)
         }
 
-        // 4. LIVE 3D BACKSTAGE EQUALIZER VISUALIZER WALL (10 glowing dancing bars!)
         for (i in 0 until 10) {
             val zPos = -3.6f + i * 0.80f
             val wave = 0.5f + 0.5f * sin(animTime * (5.2f + i * 0.45f) + i * 0.9f)
@@ -1091,11 +1438,9 @@ class GalleryRenderer(
             drawBox(17.75f, 0.58f + barH * 0.5f, zPos, 0.18f, barH, 0.52f, br, bg, bb, 0.30f + energy * 1.05f, 0.4f)
         }
 
-        // 5. MASSIVE CONCERT STAGE SPEAKER STACKS (Left & Right of DJ Booth — volume reactive!)
         drawProRgbTowerSpeaker(15.85f, -3.55f, rgbR, rgbG, rgbB, energy, rotY = -90f, baseY = 0.56f)
         drawProRgbTowerSpeaker(15.85f, 3.55f, rgbB, rgbR, rgbG, energy, rotY = -90f, baseY = 0.56f)
 
-        // 6. DISCO BALL ROTATING COLORED LIGHT BEAMS & STAGE GLOW
         GLES20.glEnable(GLES20.GL_BLEND)
         GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE)
         GLES20.glDepthMask(false)
@@ -1105,61 +1450,41 @@ class GalleryRenderer(
             val ang = animTime * (0.9f + energy * 0.9f) + k * (PI.toFloat() / 3f)
             val spotX = ballX + cos(ang) * 3.4f
             val spotZ = ballZ + sin(ang) * 3.4f
-            val cr = 0.5f + 0.5f * sin(ang + 0f)
+            val cr = 0.5f + 0.5f * sin(ang)
             val cg = 0.5f + 0.5f * sin(ang + 2.1f)
             val cb = 0.5f + 0.5f * sin(ang + 4.2f)
             drawGlowPlane(spotX, 0.03f, spotZ, -90f, 0f, 1.9f, 1.9f, cr, cg, cb, beamAlpha)
         }
-        // Disco ball ambient ceiling halo
         drawGlowPlane(ballX, 4.52f, ballZ, 90f, 0f, 4.2f, 4.2f, rgbR, rgbG, rgbB, beamAlpha * 0.75f)
 
         GLES20.glDepthMask(true)
         GLES20.glDisable(GLES20.GL_BLEND)
     }
 
-    // Photorealistic procedural Hi-Fi Tower Speaker with volume-reactive visual pump & RGB brightness!
     private fun drawProRgbTowerSpeaker(
-        sx: Float,
-        sz: Float,
-        r: Float,
-        g: Float,
-        b: Float,
-        soundEnergy: Float,
-        rotY: Float,
-        baseY: Float = 0f
+        sx: Float, sz: Float, r: Float, g: Float, b: Float,
+        soundEnergy: Float, rotY: Float, baseY: Float = 0f
     ) {
-        // Compute directional basis for rotY = 0 (facing +Z) or -90 (facing -X)
         val facingNegX = (rotY < -45f)
         fun placeBox(lx: Float, ly: Float, lz: Float, w: Float, h: Float, d: Float, cr: Float, cg: Float, cb: Float, em: Float, sp: Float) {
-            if (facingNegX) {
-                drawBox(sx - lz, baseY + ly, sz + lx, d, h, w, cr, cg, cb, em, sp)
-            } else {
-                drawBox(sx + lx, baseY + ly, sz + lz, w, h, d, cr, cg, cb, em, sp)
-            }
+            if (facingNegX) drawBox(sx - lz, baseY + ly, sz + lx, d, h, w, cr, cg, cb, em, sp)
+            else drawBox(sx + lx, baseY + ly, sz + lz, w, h, d, cr, cg, cb, em, sp)
         }
         fun placeCylDriver(lx: Float, ly: Float, lz: Float, dia: Float, depth: Float, cr: Float, cg: Float, cb: Float, em: Float, sp: Float) {
-            if (facingNegX) {
-                drawCylX(sx - lz, baseY + ly, sz + lx, dia, depth, cr, cg, cb, em, sp)
-            } else {
-                drawCylZ(sx + lx, baseY + ly, sz + lz, dia, depth, cr, cg, cb, em, sp)
-            }
+            if (facingNegX) drawCylX(sx - lz, baseY + ly, sz + lx, dia, depth, cr, cg, cb, em, sp)
+            else drawCylZ(sx + lx, baseY + ly, sz + lz, dia, depth, cr, cg, cb, em, sp)
         }
         fun placeCylV(lx: Float, ly: Float, lz: Float, dia: Float, h: Float, cr: Float, cg: Float, cb: Float, em: Float, sp: Float) {
-            if (facingNegX) {
-                drawCylY(sx - lz, baseY + ly, sz + lx, dia, h, cr, cg, cb, em, sp)
-            } else {
-                drawCylY(sx + lx, baseY + ly, sz + lz, dia, h, cr, cg, cb, em, sp)
-            }
+            if (facingNegX) drawCylY(sx - lz, baseY + ly, sz + lx, dia, h, cr, cg, cb, em, sp)
+            else drawCylY(sx + lx, baseY + ly, sz + lz, dia, h, cr, cg, cb, em, sp)
         }
 
-        // Visual intensity scales directly with actual volume + Sound Boost!
         val e = soundEnergy.coerceIn(0f, 1.8f)
         val rgbEm = (0.14f + e * 0.92f).coerceIn(0.10f, 1.45f)
         val beatSin = sin(animTime * (10.5f + e * 4.5f))
         val vibScale = 1.0f + 0.085f * e * beatSin
         val conePump = 0.032f * e * beatSin
 
-        // 4 brass isolation feet + plinth + layered walnut-obsidian cabinet
         for (fx in listOf(-0.34f, 0.34f)) {
             for (fz in listOf(-0.28f, 0.28f)) {
                 placeCylV(fx, 0.04f, fz, 0.08f, 0.08f, 0.85f, 0.67f, 0.36f, 0.15f, 0.95f)
@@ -1172,21 +1497,15 @@ class GalleryRenderer(
         placeBox(0f, 1.32f, 0.34f, 0.64f, 2.24f, 0.04f, 0.05f, 0.05f, 0.07f, 0.04f, 0.95f)
         placeBox(0f, 2.51f, 0f, 0.70f, 0.05f, 0.64f, 0.20f, 0.20f, 0.25f, 0.08f, 0.95f)
 
-        // Vertical RGB side light tubes (brighter when louder!)
         placeCylV(-0.34f, 1.32f, 0.34f, 0.038f, 2.18f, r, g, b, rgbEm, 0f)
         placeCylV(0.34f, 1.32f, 0.34f, 0.038f, 2.18f, r, g, b, rgbEm, 0f)
 
-        // Top Silk-Dome Tweeter
         val twY = 2.18f
         placeCylDriver(0f, twY, 0.365f, 0.26f, 0.03f, r, g, b, rgbEm, 0.5f)
         placeCylDriver(0f, twY, 0.375f, 0.21f, 0.03f, 0.16f, 0.16f, 0.20f, 0.05f, 0.9f)
         placeCylDriver(0f, twY, 0.390f, 0.09f, 0.04f, 0.88f, 0.70f, 0.38f, 0.25f, 0.98f)
 
-        // Dual Round Woofers (mid-woofer + deep subwoofer with volume-driven cone excursion!)
-        val driverSpecs = arrayOf(
-            floatArrayOf(1.62f, 0.46f),
-            floatArrayOf(0.96f, 0.54f)
-        )
+        val driverSpecs = arrayOf(floatArrayOf(1.62f, 0.46f), floatArrayOf(0.96f, 0.54f))
         for (i in driverSpecs.indices) {
             val dy = driverSpecs[i][0]
             val scaleMul = if (i == 1) vibScale else (1f + (vibScale - 1f) * 0.55f)
@@ -1200,7 +1519,6 @@ class GalleryRenderer(
             placeCylDriver(0f, dy, 0.408f + bump, dia * 0.28f, 0.038f, 0.84f, 0.67f, 0.36f, 0.22f + e * 0.25f, 0.98f)
         }
 
-        // Bottom Bass-Reflex Port
         placeCylDriver(0f, 0.42f, 0.365f, 0.20f, 0.03f, 0.32f, 0.33f, 0.38f, 0.08f, 0.9f)
         placeCylDriver(0f, 0.42f, 0.375f, 0.14f, 0.03f, 0.02f, 0.02f, 0.03f, 0.0f, 0.1f)
     }
@@ -1243,28 +1561,52 @@ class GalleryRenderer(
 
         if (isSeated) {
             found = TargetInfo(TargetType.SOFA_STAND, -1, "Stand Up")
+        } else if (activeCustomFolder != null) {
+            // Check Exit Door back to parent room
+            val exitDist = when (currentRoom) {
+                RoomType.PHOTOS -> hypot(camX - (-6.0f), camZ - 0f)
+                RoomType.VIDEOS -> hypot(camX - 0f, camZ - (-6.0f))
+                RoomType.AUDIO -> hypot(camX - 6.0f, camZ - 0f)
+                RoomType.DOCUMENTS -> hypot(camX - 0f, camZ - 6.0f)
+                else -> 99f
+            }
+            val distSofa = hypot(camX - 0f, camZ - (-10.2f))
+            found = when {
+                exitDist < 2.25f -> TargetInfo(TargetType.EXIT_CUSTOM, -1, "Exit: ${activeCustomFolder?.name ?: "Room"}")
+                currentRoom == RoomType.VIDEOS && distSofa < 2.35f -> TargetInfo(TargetType.SOFA_SIT, -1, "Sit on Sofa")
+                else -> raycastLookTarget(eyeY)
+            }
         } else {
+            // Check nearest Custom Room Door in current parent room
+            var nearestCustom: DoorPlacement? = null
+            var bestDist = 2.25f
+            for (dp in activeDoorPlacements) {
+                val d = hypot(camX - dp.x, camZ - dp.z)
+                if (d < bestDist) {
+                    bestDist = d
+                    nearestCustom = dp
+                }
+            }
+
             val distCinemaGate = hypot(camX - 0f, camZ - (-6.0f))
             val distPhotosGate = hypot(camX - (-6.0f), camZ - 0f)
             val distAudioGate = hypot(camX - 6.0f, camZ - 0f)
+            val distDocsGate = hypot(camX - 0f, camZ - 6.0f)
             val distSofa = hypot(camX - 0f, camZ - (-10.2f))
 
-            when {
-                distCinemaGate < 2.45f -> {
-                    found = TargetInfo(TargetType.GATE_CINEMA, -1, if (cinemaDoorWantedOpen) "Close Gate" else "Open Gate")
-                }
-                distPhotosGate < 2.45f -> {
-                    found = TargetInfo(TargetType.GATE_PHOTOS, -1, if (photosDoorWantedOpen) "Close Gate" else "Open Gate")
-                }
-                distAudioGate < 2.45f -> {
-                    found = TargetInfo(TargetType.GATE_AUDIO, -1, if (audioDoorWantedOpen) "Close Gate" else "Open Gate")
-                }
-                currentRoom == RoomType.VIDEOS && distSofa < 2.35f -> {
-                    found = TargetInfo(TargetType.SOFA_SIT, -1, "Sit on Sofa")
-                }
-                else -> {
-                    found = raycastLookTarget(eyeY)
-                }
+            found = when {
+                nearestCustom != null -> TargetInfo(
+                    TargetType.CUSTOM_DOOR,
+                    -1,
+                    "Enter: ${nearestCustom.folder.name}",
+                    nearestCustom.folder.id
+                )
+                distCinemaGate < 2.45f -> TargetInfo(TargetType.GATE_CINEMA, -1, if (cinemaDoorWantedOpen) "Close Gate" else "Open Gate")
+                distPhotosGate < 2.45f -> TargetInfo(TargetType.GATE_PHOTOS, -1, if (photosDoorWantedOpen) "Close Gate" else "Open Gate")
+                distAudioGate < 2.45f -> TargetInfo(TargetType.GATE_AUDIO, -1, if (audioDoorWantedOpen) "Close Gate" else "Open Gate")
+                distDocsGate < 2.45f -> TargetInfo(TargetType.GATE_DOCUMENTS, -1, if (docsDoorWantedOpen) "Close Gate" else "Open Gate")
+                currentRoom == RoomType.VIDEOS && distSofa < 2.35f -> TargetInfo(TargetType.SOFA_SIT, -1, "Sit on Sofa")
+                else -> raycastLookTarget(eyeY)
             }
         }
 
@@ -1279,64 +1621,92 @@ class GalleryRenderer(
         val dirY = sin(camPitch)
         val dirZ = -cos(camYaw) * cos(camPitch)
 
-        if (currentRoom == RoomType.PHOTOS || currentRoom == RoomType.CUSTOM) {
-            val halfW = 3.7f
-            val spacing = 4.4f
-            val list = getActiveGalleryList()
-            if (abs(dirZ) > 0.15f) {
-                val isSouth = dirZ > 0f
-                val wallZ = if (isSouth) halfW - 0.1f else -halfW + 0.1f
-                val t = (wallZ - camZ) / dirZ
-                if (t in 0.5f..7.5f) {
-                    val hx = camX + dirX * t
-                    val hy = eyeY + dirY * t
-                    if (hy in 0.70f..3.25f && hx < -7.2f) {
-                        val pair = ((-hx - 9.0f) / spacing + 0.5f).toInt()
-                        val idx = pair * 2 + if (isSouth) 1 else 0
-                        if (pair >= 0 && idx in list.indices) {
-                            val frameX = -(9.0f + pair * spacing)
-                            if (abs(hx - frameX) < 1.60f) {
-                                return TargetInfo(TargetType.PHOTO, idx, list[idx].title)
+        when (currentRoom) {
+            RoomType.PHOTOS -> {
+                val halfW = 3.7f
+                val spacing = 4.4f
+                val startX = photosFirstFrameX()
+                val list = getActivePhotoList()
+                if (abs(dirZ) > 0.15f) {
+                    val isSouth = dirZ > 0f
+                    val wallZ = if (isSouth) halfW - 0.1f else -halfW + 0.1f
+                    val t = (wallZ - camZ) / dirZ
+                    if (t in 0.5f..7.5f) {
+                        val hx = camX + dirX * t
+                        val hy = eyeY + dirY * t
+                        if (hy in 0.70f..3.25f && hx < startX + 1.8f) {
+                            val pair = ((startX - hx) / spacing + 0.5f).toInt()
+                            val idx = pair * 2 + if (isSouth) 1 else 0
+                            if (pair >= 0 && idx in list.indices) {
+                                val frameX = startX - pair * spacing
+                                if (abs(hx - frameX) < 1.60f) {
+                                    return TargetInfo(TargetType.PHOTO, idx, list[idx].title)
+                                }
                             }
                         }
                     }
                 }
             }
-        } else if (currentRoom == RoomType.VIDEOS) {
-            if (dirZ < -0.2f) {
-                val t = (-16.25f - camZ) / dirZ
-                if (t in 0.8f..11f) {
-                    val hx = camX + dirX * t
-                    val hy = eyeY + dirY * t
-                    if (abs(hx) < 3.0f && hy in 0.8f..4.2f) {
-                        val title = videos.getOrNull(currentVideoIndex)?.title ?: "Cinema TV"
-                        return TargetInfo(TargetType.CINEMA_SCREEN, currentVideoIndex, title)
+            RoomType.DOCUMENTS -> {
+                val halfW = 3.7f
+                val spacing = 4.4f
+                val startZ = docsFirstFrameZ()
+                val list = getActiveDocumentList()
+                if (abs(dirX) > 0.15f) {
+                    val isEast = dirX > 0f
+                    val wallX = if (isEast) halfW - 0.1f else -halfW + 0.1f
+                    val t = (wallX - camX) / dirX
+                    if (t in 0.5f..7.5f) {
+                        val hz = camZ + dirZ * t
+                        val hy = eyeY + dirY * t
+                        if (hy in 0.70f..3.25f && hz > startZ - 1.8f) {
+                            val pair = ((hz - startZ) / spacing + 0.5f).toInt()
+                            val idx = pair * 2 + if (isEast) 1 else 0
+                            if (pair >= 0 && idx in list.indices) {
+                                val frameZ = startZ + pair * spacing
+                                if (abs(hz - frameZ) < 1.50f) {
+                                    return TargetInfo(TargetType.DOCUMENT, idx, list[idx].title)
+                                }
+                            }
+                        }
                     }
                 }
             }
-        } else if (currentRoom == RoomType.AUDIO) {
-            if (dirX > 0.25f) {
-                val t = (15.0f - camX) / dirX
-                if (t in 0.8f..9.0f) {
-                    val hz = camZ + dirZ * t
-                    val hy = eyeY + dirY * t
-                    if (abs(hz) < 2.2f && hy in 0.6f..2.6f) {
-                        val title = audios.getOrNull(currentAudioIndex)?.title ?: "DJ Booth"
-                        return TargetInfo(TargetType.DJ_BOOTH, currentAudioIndex, title)
+            RoomType.VIDEOS -> {
+                if (dirZ < -0.2f) {
+                    val t = (-16.25f - camZ) / dirZ
+                    if (t in 0.8f..11f) {
+                        val hx = camX + dirX * t
+                        val hy = eyeY + dirY * t
+                        if (abs(hx) < 3.0f && hy in 0.8f..4.2f) {
+                            val title = getActiveVideoList().getOrNull(currentVideoIndex)?.title ?: "Cinema TV"
+                            return TargetInfo(TargetType.CINEMA_SCREEN, currentVideoIndex, title)
+                        }
                     }
                 }
             }
+            RoomType.AUDIO -> {
+                if (dirX > 0.25f) {
+                    val t = (15.0f - camX) / dirX
+                    if (t in 0.8f..9.0f) {
+                        val hz = camZ + dirZ * t
+                        val hy = eyeY + dirY * t
+                        if (abs(hz) < 2.2f && hy in 0.6f..2.6f) {
+                            val title = getActiveAudioList().getOrNull(currentAudioIndex)?.title ?: "DJ Booth"
+                            return TargetInfo(TargetType.DJ_BOOTH, currentAudioIndex, title)
+                        }
+                    }
+                }
+            }
+            else -> {}
         }
         return TargetInfo()
     }
 
     private fun drawPlane(
-        x: Float, y: Float, z: Float,
-        rotX: Float, rotY: Float,
-        sx: Float, sy: Float,
-        r: Float, g: Float, b: Float,
-        texId: Int, emissive: Float, spec: Float,
-        unlit: Boolean = false
+        x: Float, y: Float, z: Float, rotX: Float, rotY: Float,
+        sx: Float, sy: Float, r: Float, g: Float, b: Float,
+        texId: Int, emissive: Float, spec: Float, unlit: Boolean = false
     ) {
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.translateM(modelMatrix, 0, x, y, z)
@@ -1368,7 +1738,6 @@ class GalleryRenderer(
         Matrix.rotateM(modelMatrix, 0, rotY, 0f, 1f, 0f)
         Matrix.scaleM(modelMatrix, 0, sx, sy, 1f)
         Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
-
         GLES20.glUniformMatrix4fv(litShader.uModel, 1, false, modelMatrix, 0)
         GLES20.glUniformMatrix4fv(litShader.uMvp, 1, false, mvpMatrix, 0)
         GLES20.glUniform4f(litShader.uBaseColor, r, g, b, alpha)
@@ -1380,10 +1749,8 @@ class GalleryRenderer(
     }
 
     private fun drawGlowPlane(
-        x: Float, y: Float, z: Float,
-        rotX: Float, rotY: Float,
-        sx: Float, sy: Float,
-        r: Float, g: Float, b: Float, alpha: Float
+        x: Float, y: Float, z: Float, rotX: Float, rotY: Float,
+        sx: Float, sy: Float, r: Float, g: Float, b: Float, alpha: Float
     ) {
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.translateM(modelMatrix, 0, x, y, z)
@@ -1391,7 +1758,6 @@ class GalleryRenderer(
         if (rotX != 0f) Matrix.rotateM(modelMatrix, 0, rotX, 1f, 0f, 0f)
         Matrix.scaleM(modelMatrix, 0, sx, sy, 1f)
         Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
-
         GLES20.glUniformMatrix4fv(litShader.uModel, 1, false, modelMatrix, 0)
         GLES20.glUniformMatrix4fv(litShader.uMvp, 1, false, mvpMatrix, 0)
         GLES20.glUniform4f(litShader.uBaseColor, r, g, b, alpha.coerceIn(0f, 1f))
@@ -1405,21 +1771,15 @@ class GalleryRenderer(
         unitPlane.drawLit(litShader)
     }
 
-    private fun drawBox(
-        x: Float, y: Float, z: Float,
-        sx: Float, sy: Float, sz: Float,
-        r: Float, g: Float, b: Float,
-        emissive: Float, spec: Float
-    ) {
+    private fun drawBox(x: Float, y: Float, z: Float, sx: Float, sy: Float, sz: Float, r: Float, g: Float, b: Float, em: Float, spec: Float) {
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.translateM(modelMatrix, 0, x, y, z)
         Matrix.scaleM(modelMatrix, 0, sx, sy, sz)
         Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
-
         GLES20.glUniformMatrix4fv(litShader.uModel, 1, false, modelMatrix, 0)
         GLES20.glUniformMatrix4fv(litShader.uMvp, 1, false, mvpMatrix, 0)
         GLES20.glUniform4f(litShader.uBaseColor, r, g, b, 1f)
-        GLES20.glUniform1f(litShader.uEmissive, emissive)
+        GLES20.glUniform1f(litShader.uEmissive, em)
         GLES20.glUniform1f(litShader.uSpecular, spec)
         GLES20.glUniform1f(litShader.uUnlit, 0f)
         GLES20.glUniform1f(litShader.uUseTexture, 0f)
@@ -1472,11 +1832,7 @@ class GalleryRenderer(
         cylY.drawLit(litShader)
     }
 
-    private fun drawSphere(
-        x: Float, y: Float, z: Float, dia: Float,
-        r: Float, g: Float, b: Float,
-        texId: Int, em: Float, spec: Float, spinDeg: Float
-    ) {
+    private fun drawSphere(x: Float, y: Float, z: Float, dia: Float, r: Float, g: Float, b: Float, texId: Int, em: Float, spec: Float, spinDeg: Float) {
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.translateM(modelMatrix, 0, x, y, z)
         if (spinDeg != 0f) Matrix.rotateM(modelMatrix, 0, spinDeg, 0f, 1f, 0f)
@@ -1543,7 +1899,6 @@ class GalleryRenderer(
         val ids = IntArray(1)
         for (entry in sorted) {
             if (toRemove <= 0) break
-            // Never evict a photo that was drawn on screen recently!
             if (frameCounter - entry.value < 30L) continue
             val key = entry.key
             val tex = loadedTextures.remove(key) ?: continue
@@ -1583,7 +1938,7 @@ class GalleryRenderer(
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR_MIPMAP_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
         if (supportsAnisotropy) {
-            GLES20.glTexParameterf(GLES20.GL_TEXTURE_2D, 0x84FE, maxAnisotropy) // GL_TEXTURE_MAX_ANISOTROPY_EXT
+            GLES20.glTexParameterf(GLES20.GL_TEXTURE_2D, 0x84FE, maxAnisotropy)
         }
         val wrap = if (repeat) GLES20.GL_REPEAT else GLES20.GL_CLAMP_TO_EDGE
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, wrap)
@@ -1647,8 +2002,7 @@ class GalleryRenderer(
     }
 
     private fun createSignBitmap(title: String, subtitle: String, accent: Int): Bitmap {
-        val w = 768
-        val h = 340
+        val w = 768; val h = 340
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         val bg = Paint().apply {
@@ -1665,7 +2019,7 @@ class GalleryRenderer(
 
         val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = accent
-            textSize = 58f
+            textSize = 56f
             textAlign = Paint.Align.CENTER
             isFakeBoldText = true
         }

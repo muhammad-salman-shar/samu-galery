@@ -11,6 +11,7 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.Shader
+import android.graphics.pdf.PdfRenderer
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -26,7 +27,7 @@ import kotlin.math.min
 object MediaRepository {
 
     private const val PREF_NAME = "samu_custom_rooms"
-    private const val KEY_ROOMS_JSON = "rooms_v1"
+    private const val KEY_ROOMS_JSON = "rooms_v2"
 
     private val curatedTitles = listOf(
         "Aurora Horizon",
@@ -41,6 +42,10 @@ object MediaRepository {
         "Kinetic Echo",
         "Lunar Glass",
         "Nocturne IV"
+    )
+
+    private val docExtensions = setOf(
+        "pdf", "doc", "docx", "txt", "xls", "xlsx", "ppt", "pptx", "csv", "rtf", "epub", "md"
     )
 
     suspend fun loadPhotos(context: Context, maxCount: Int = 1200): List<MediaItem> =
@@ -202,6 +207,86 @@ object MediaRepository {
             result
         }
 
+    suspend fun loadDocuments(context: Context, maxCount: Int = 300): List<MediaItem> =
+        withContext(Dispatchers.IO) {
+            val result = ArrayList<MediaItem>()
+            try {
+                val collection = MediaStore.Files.getContentUri("external")
+                val projection = arrayOf(
+                    MediaStore.Files.FileColumns._ID,
+                    MediaStore.Files.FileColumns.DISPLAY_NAME,
+                    MediaStore.Files.FileColumns.MIME_TYPE,
+                    MediaStore.Files.FileColumns.SIZE
+                )
+                val sort = "${MediaStore.Files.FileColumns.DATE_ADDED} DESC"
+                context.contentResolver.query(
+                    collection,
+                    projection,
+                    null,
+                    null,
+                    sort
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+                    val nameCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
+                    val mimeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.MIME_TYPE)
+                    val sizeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
+                    while (cursor.moveToNext() && result.size < maxCount) {
+                        val rawName = if (nameCol >= 0) cursor.getString(nameCol) else null
+                        if (rawName.isNullOrBlank() || rawName.startsWith(".")) continue
+                        val ext = rawName.substringAfterLast('.', "").lowercase()
+                        if (ext !in docExtensions) continue
+                        val sizeBytes = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
+                        if (sizeBytes <= 0L) continue
+                        val id = cursor.getLong(idCol)
+                        val mime = if (mimeCol >= 0) (cursor.getString(mimeCol) ?: ext.uppercase()) else ext.uppercase()
+                        val title = rawName.substringBeforeLast('.').replace('_', ' ').trim().ifEmpty { rawName }
+                        val uri = ContentUris.withAppendedId(collection, id)
+                        result.add(
+                            MediaItem(
+                                id = 9_000_000_000L + id,
+                                uri = uri,
+                                title = title,
+                                isVideo = false,
+                                width = 850,
+                                height = 1100,
+                                durationMs = sizeBytes,
+                                proceduralIndex = -1,
+                                isAudio = false,
+                                artist = ext.uppercase(),
+                                isDocument = true,
+                                mimeType = mime
+                            )
+                        )
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            if (result.isEmpty()) createSampleDocuments() else result
+        }
+
+    fun createSampleDocuments(): List<MediaItem> {
+        val samples = listOf(
+            Triple("Project Blueprint", "PDF", "Architecture Overview"),
+            Triple("Annual Notes", "DOCX", "Personal Archive"),
+            Triple("Budget Sheet", "XLSX", "Financial Summary"),
+            Triple("Reading List", "TXT", "Curated Library")
+        )
+        return samples.mapIndexed { i, (t, ext, sub) ->
+            MediaItem(
+                id = -(100L + i),
+                uri = null,
+                title = t,
+                isVideo = false,
+                width = 850,
+                height = 1100,
+                proceduralIndex = i,
+                artist = ext,
+                isDocument = true,
+                mimeType = sub
+            )
+        }
+    }
+
     fun saveCustomRooms(context: Context, rooms: List<CustomRoomFolder>) {
         try {
             val arr = JSONArray()
@@ -209,6 +294,7 @@ object MediaRepository {
                 val obj = JSONObject()
                 obj.put("id", r.id)
                 obj.put("name", r.name)
+                obj.put("category", r.category.name)
                 val itemsArr = JSONArray()
                 for (it in r.items) {
                     val io = JSONObject()
@@ -217,6 +303,8 @@ object MediaRepository {
                     io.put("title", it.title)
                     io.put("isVideo", it.isVideo)
                     io.put("isAudio", it.isAudio)
+                    io.put("isDocument", it.isDocument)
+                    io.put("mimeType", it.mimeType)
                     io.put("w", it.width)
                     io.put("h", it.height)
                     io.put("dur", it.durationMs)
@@ -237,13 +325,16 @@ object MediaRepository {
     fun loadCustomRooms(context: Context): MutableList<CustomRoomFolder> {
         val out = mutableListOf<CustomRoomFolder>()
         try {
-            val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-                .getString(KEY_ROOMS_JSON, null) ?: return out
+            val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            val raw = prefs.getString(KEY_ROOMS_JSON, null)
+                ?: prefs.getString("rooms_v1", null)
+                ?: return out
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
                 val id = obj.optString("id", "room_$i")
                 val name = obj.optString("name", "Room ${i + 1}")
+                val cat = RoomCategory.fromName(obj.optString("category", "PHOTOS"))
                 val itemsArr = obj.optJSONArray("items") ?: JSONArray()
                 val list = mutableListOf<MediaItem>()
                 for (j in 0 until itemsArr.length()) {
@@ -261,11 +352,13 @@ object MediaRepository {
                             durationMs = io.optLong("dur", 0L),
                             proceduralIndex = -1,
                             isAudio = io.optBoolean("isAudio", false),
-                            artist = io.optString("artist", "")
+                            artist = io.optString("artist", ""),
+                            isDocument = io.optBoolean("isDocument", false),
+                            mimeType = io.optString("mimeType", "")
                         )
                     )
                 }
-                out.add(CustomRoomFolder(id, name, list))
+                out.add(CustomRoomFolder(id, name, cat, list))
             }
         } catch (_: Throwable) {
         }
@@ -296,17 +389,19 @@ object MediaRepository {
         }
     }
 
-    // High-clarity 1280px wall decode so text on screenshots & IDs stays razor-sharp!
-    fun decodeWallBitmap(context: Context, item: MediaItem, maxDim: Int = 1280): Bitmap? {
-        if (item.uri == null) {
-            return generateProceduralArt(item.proceduralIndex.coerceAtLeast(0), min(maxDim, 900), item.aspectRatio)
+    fun decodeWallBitmap(context: Context, item: MediaItem, maxDim: Int = 1024): Bitmap? {
+        if (item.isDocument) {
+            return decodeDocumentBitmap(context, item, min(maxDim, 900))
         }
         if (item.isAudio) {
             return generateAudioArt(item.title, item.artist, 512)
         }
+        if (item.uri == null) {
+            return generateProceduralArt(item.proceduralIndex.coerceAtLeast(0), min(maxDim, 900), item.aspectRatio)
+        }
         return try {
             if (item.isVideo) {
-                decodeVideoPoster(context, item.uri, min(maxDim, 960))
+                decodeVideoPoster(context, item.uri, min(maxDim, 900))
             } else {
                 decodeExactAspectImage(context, item.uri, maxDim)
             }
@@ -316,6 +411,9 @@ object MediaRepository {
     }
 
     fun decodeGridThumb(context: Context, item: MediaItem, sizePx: Int = 220): Bitmap? {
+        if (item.isDocument) {
+            return generateDocumentArt(item.title, item.artist.ifEmpty { "DOC" }, sizePx, sizePx)
+        }
         if (item.isAudio) {
             return generateAudioArt(item.title, item.artist, sizePx)
         }
@@ -340,6 +438,9 @@ object MediaRepository {
     }
 
     fun decodeHighResImage(context: Context, item: MediaItem, maxDim: Int = 2048): Bitmap? {
+        if (item.isDocument) {
+            return decodeDocumentBitmap(context, item, 1400)
+        }
         if (item.uri == null) {
             return generateProceduralArt(item.proceduralIndex.coerceAtLeast(0), 1024, item.aspectRatio)
         }
@@ -348,6 +449,90 @@ object MediaRepository {
         } catch (_: Throwable) {
             decodeWallBitmap(context, item, 1024)
         }
+    }
+
+    private fun decodeDocumentBitmap(context: Context, item: MediaItem, maxDim: Int): Bitmap {
+        val ext = item.artist.ifEmpty { "DOC" }.uppercase()
+        if (item.uri != null && (ext == "PDF" || item.mimeType.contains("pdf", ignoreCase = true))) {
+            try {
+                context.contentResolver.openFileDescriptor(item.uri, "r")?.use { pfd ->
+                    val renderer = PdfRenderer(pfd)
+                    try {
+                        if (renderer.pageCount > 0) {
+                            val page = renderer.openPage(0)
+                            try {
+                                val pw = page.width.coerceAtLeast(1)
+                                val ph = page.height.coerceAtLeast(1)
+                                val scale = maxDim.toFloat() / max(pw, ph).toFloat()
+                                val bw = max(120, (pw * scale).toInt())
+                                val bh = max(120, (ph * scale).toInt())
+                                val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+                                bmp.eraseColor(Color.WHITE)
+                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                return bmp
+                            } finally {
+                                page.close()
+                            }
+                        }
+                    } finally {
+                        renderer.close()
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        val h = maxDim
+        val w = (maxDim * 0.77f).toInt()
+        return generateDocumentArt(item.title, ext, w, h)
+    }
+
+    fun generateDocumentArt(title: String, extLabel: String, w: Int, h: Int): Bitmap {
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(0f, 0f, 0f, h.toFloat(), 0xFFFBF8F1.toInt(), 0xFFEDE4D3.toInt(), Shader.TileMode.CLAMP)
+        }
+        c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), bg)
+
+        val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF7FD6A4.toInt()
+            style = Paint.Style.STROKE
+            strokeWidth = max(3f, w * 0.015f)
+        }
+        c.drawRect(w * 0.05f, h * 0.04f, w * 0.95f, h * 0.96f, border)
+
+        val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF153829.toInt()
+            style = Paint.Style.FILL
+        }
+        c.drawRect(w * 0.14f, h * 0.12f, w * 0.46f, h * 0.22f, badgePaint)
+
+        val extPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF7FD6A4.toInt()
+            textSize = max(16f, h * 0.055f)
+            isFakeBoldText = true
+        }
+        c.drawText(extLabel.take(5), w * 0.18f, h * 0.19f, extPaint)
+
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF1A1D24.toInt()
+            textSize = max(16f, h * 0.055f)
+            isFakeBoldText = true
+        }
+        val clean = if (title.length > 22) title.take(21) + "…" else title
+        c.drawText(clean, w * 0.14f, h * 0.36f, titlePaint)
+
+        // Decorative document lines
+        val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0x44222630
+            strokeWidth = max(2f, h * 0.012f)
+        }
+        for (row in 0 until 6) {
+            val ly = h * (0.46f + row * 0.07f)
+            val endX = if (row == 5) w * 0.58f else w * 0.85f
+            c.drawLine(w * 0.14f, ly, endX, ly, linePaint)
+        }
+        return bmp
     }
 
     private fun decodeVideoPoster(context: Context, uri: Uri, maxDim: Int): Bitmap? {
