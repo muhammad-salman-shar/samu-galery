@@ -3,7 +3,9 @@ package com.neurasamu.build.galery
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
+import android.util.LruCache
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -47,13 +49,13 @@ data class DiscoveredHost(
     val lastSeenMs: Long
 )
 
-data class RemoteVideoSync(
+data class RemoteMediaSync(
     val streamUrl: String,
     val title: String,
     val positionMs: Long,
     val playing: Boolean,
     val aspectRatio: Float,
-    val seq: Long
+    val estimatedLatencyMs: Long
 )
 
 data class RemotePhotoMeta(
@@ -69,9 +71,12 @@ class CoopMultiplayerManager(
     private val getHostPhotos: () -> List<MediaItem>,
     private val onStatusChanged: (role: CoopRole, connected: Boolean, statusText: String) -> Unit,
     private val onPeerAvatarUpdated: (PeerAvatarState) -> Unit,
-    private val onRemoteVideoSync: (RemoteVideoSync) -> Unit,
+    private val onRemoteVideoSync: (RemoteMediaSync) -> Unit,
+    private val onRemoteAudioSync: (RemoteMediaSync) -> Unit,
     private val onRemoteDoorSync: (doorName: String, isOpen: Boolean) -> Unit,
     private val onRemoteHostPhotosReceived: (List<RemotePhotoMeta>) -> Unit,
+    private val onRemoteChatReceived: (senderName: String, message: String) -> Unit,
+    private val onRemoteDrawEvent: (JSONObject) -> Unit,
     private val onHostDiscovered: (List<DiscoveredHost>) -> Unit
 ) {
 
@@ -91,13 +96,24 @@ class CoopMultiplayerManager(
     @Volatile var hostIpAddress: String = ""
         private set
 
-    // Host's currently selected video for live HTTP streaming to Guest
+    // Host's active Cinema Video & Music Hub Audio (stable URLs -> ZERO re-buffer lag!)
     @Volatile private var hostedVideoUri: Uri? = null
     @Volatile private var hostedVideoTitle: String = ""
     @Volatile private var hostedVideoAspect: Float = 16f / 9f
     @Volatile private var hostedVideoPosMs: Long = 0L
     @Volatile private var hostedVideoPlaying: Boolean = false
-    @Volatile private var videoSyncSeq: Long = 0L
+
+    @Volatile private var hostedAudioUri: Uri? = null
+    @Volatile private var hostedAudioTitle: String = ""
+    @Volatile private var hostedAudioPosMs: Long = 0L
+    @Volatile private var hostedAudioPlaying: Boolean = false
+
+    // RTT latency tracking for tight audio/video sync across both phones
+    @Volatile private var halfRttMs: Long = 35L
+
+    // Cached JPEG bytes for Host photos (fixes half-shared / timeout issues completely!)
+    private val photoJpegCache = object : LruCache<Int, ByteArray>(36) {}
+    private val photoEncodeLock = Any()
 
     private val ioPool = Executors.newCachedThreadPool()
     private val sendExec = Executors.newSingleThreadExecutor()
@@ -107,6 +123,7 @@ class CoopMultiplayerManager(
     private var activeSocket: Socket? = null
     private var activeWriter: PrintWriter? = null
     private var discoverySocket: DatagramSocket? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
     @Volatile private var running = false
     @Volatile private var scanning = false
 
@@ -120,7 +137,7 @@ class CoopMultiplayerManager(
             for (iface in ifaces) {
                 if (!iface.isUp || iface.isLoopback) continue
                 val n = iface.name.lowercase()
-                val preferred = n.contains("wlan") || n.contains("ap") || n.contains("swlan") || n.contains("wifi")
+                val preferred = n.contains("wlan") || n.contains("ap") || n.contains("swlan") || n.contains("wifi") || n.contains("bt-pan")
                 for (addr in iface.inetAddresses.toList()) {
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
                         val ip = addr.hostAddress ?: continue
@@ -135,32 +152,71 @@ class CoopMultiplayerManager(
         return "127.0.0.1"
     }
 
+    private fun collectBroadcastAddresses(): List<InetAddress> {
+        val list = LinkedHashSet<InetAddress>()
+        try {
+            list.add(InetAddress.getByName("255.255.255.255"))
+            val ifaces = NetworkInterface.getNetworkInterfaces()?.toList() ?: emptyList()
+            for (iface in ifaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                for (ia in iface.interfaceAddresses) {
+                    val bc = ia.broadcast
+                    if (bc is Inet4Address) list.add(bc)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return list.toList()
+    }
+
+    private fun acquireMulticastLock() {
+        try {
+            if (multicastLock == null) {
+                val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                multicastLock = wm?.createMulticastLock("samu_coop_lock")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (multicastLock?.isHeld == false) multicastLock?.acquire()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        try {
+            if (multicastLock?.isHeld == true) multicastLock?.release()
+        } catch (_: Throwable) {
+        }
+    }
+
     fun startHosting(playerName: String = localPlayerName) {
         stopSession()
+        acquireMulticastLock()
         localPlayerName = playerName.trim().ifEmpty { "Host" }.take(14)
         role = CoopRole.HOST
         running = true
+        photoJpegCache.evictAll()
         hostIpAddress = getLocalIpAddress()
         onStatusChanged(role, false, "Hosting on $hostIpAddress — waiting for friend...")
 
-        // 1. Start Local HTTP Media Stream Server (Videos + Photos)
         ioPool.execute { runHttpMediaServer() }
-        // 2. Start TCP Real-Time Sync Server
         ioPool.execute { runTcpHostServer() }
-        // 3. Broadcast UDP Presence so Guest finds Host automatically in 1 tap
         ioPool.execute { runUdpHostBeacon() }
     }
 
     fun startDiscoveryScan() {
         if (scanning) return
         scanning = true
+        acquireMulticastLock()
         discoveredHosts.clear()
         ioPool.execute {
             var sock: DatagramSocket? = null
             try {
-                sock = DatagramSocket(UDP_PORT).apply {
+                sock = DatagramSocket(null).apply {
+                    reuseAddress = true
                     broadcast = true
-                    soTimeout = 1000
+                    soTimeout = 900
+                    bind(java.net.InetSocketAddress(UDP_PORT))
                 }
                 discoverySocket = sock
                 val buf = ByteArray(512)
@@ -177,15 +233,9 @@ class CoopMultiplayerManager(
                                 val tPort = parts[3].toIntOrNull() ?: TCP_PORT
                                 val hPort = parts[4].toIntOrNull() ?: HTTP_PORT
                                 if (hIp != getLocalIpAddress()) {
-                                    discoveredHosts[hIp] = DiscoveredHost(
-                                        name = hName,
-                                        ip = hIp,
-                                        tcpPort = tPort,
-                                        httpPort = hPort,
-                                        lastSeenMs = System.currentTimeMillis()
-                                    )
+                                    discoveredHosts[hIp] = DiscoveredHost(hName, hIp, tPort, hPort, System.currentTimeMillis())
                                     val now = System.currentTimeMillis()
-                                    val active = discoveredHosts.values.filter { now - it.lastSeenMs < 6000L }
+                                    val active = discoveredHosts.values.filter { now - it.lastSeenMs < 7000L }
                                     onHostDiscovered(active)
                                 }
                             }
@@ -206,6 +256,7 @@ class CoopMultiplayerManager(
         scanning = false
         try { discoverySocket?.close() } catch (_: Throwable) {}
         discoverySocket = null
+        if (role == CoopRole.NONE) releaseMulticastLock()
     }
 
     fun joinHost(ip: String, playerName: String = localPlayerName) {
@@ -221,12 +272,15 @@ class CoopMultiplayerManager(
         ioPool.execute {
             try {
                 val sock = Socket()
-                sock.connect(java.net.InetSocketAddress(cleanIp, TCP_PORT), 4500)
+                sock.connect(java.net.InetSocketAddress(cleanIp, TCP_PORT), 5000)
                 sock.tcpNoDelay = true
+                sock.keepAlive = true
                 attachActiveSocket(sock)
                 sendJson(JSONObject().put("t", "HELLO").put("name", localPlayerName))
+                // Kick off RTT latency probe so audio/video stays tightly synced
+                ioPool.execute { runPingLoop() }
                 readSocketLoop(sock)
-            } catch (e: Throwable) {
+            } catch (_: Throwable) {
                 if (running) {
                     onStatusChanged(CoopRole.NONE, false, "Could not connect to $cleanIp")
                     stopSession()
@@ -238,9 +292,11 @@ class CoopMultiplayerManager(
     fun stopSession() {
         running = false
         stopDiscoveryScan()
+        releaseMulticastLock()
         isConnected = false
         val prevRole = role
         role = CoopRole.NONE
+        photoJpegCache.evictAll()
         try { activeWriter?.close() } catch (_: Throwable) {}
         try { activeSocket?.close() } catch (_: Throwable) {}
         try { tcpServer?.close() } catch (_: Throwable) {}
@@ -261,10 +317,38 @@ class CoopMultiplayerManager(
         hostedVideoPosMs = positionMs
         hostedVideoPlaying = playing
         hostedVideoAspect = aspectRatio
-        videoSyncSeq++
         if (role == CoopRole.HOST && isConnected) {
             pushHostedVideoSync()
         }
+    }
+
+    fun updateHostedAudio(uri: Uri?, title: String, positionMs: Long, playing: Boolean) {
+        hostedAudioUri = uri
+        hostedAudioTitle = title
+        hostedAudioPosMs = positionMs
+        hostedAudioPlaying = playing
+        if (role == CoopRole.HOST && isConnected) {
+            pushHostedAudioSync()
+        }
+    }
+
+    fun notifyHostPhotosReady() {
+        photoJpegCache.evictAll()
+        if (role == CoopRole.HOST && isConnected) {
+            pushHostPhotoManifest()
+        }
+    }
+
+    fun sendChatMessage(message: String) {
+        val clean = message.trim().take(60)
+        if (clean.isEmpty() || !isConnected || role == CoopRole.NONE) return
+        sendJson(JSONObject().put("t", "CHAT").put("msg", clean).put("from", localPlayerName))
+    }
+
+    fun sendDrawEvent(eventObj: JSONObject) {
+        if (!isConnected || role == CoopRole.NONE) return
+        eventObj.put("t", "DRAW")
+        sendJson(eventObj)
     }
 
     fun sendPlayerPose(
@@ -274,7 +358,7 @@ class CoopMultiplayerManager(
     ) {
         if (!isConnected || role == CoopRole.NONE) return
         val now = System.currentTimeMillis()
-        if (now - lastPoseSentMs < 48L) return // ~20Hz ultra-lightweight pose sync
+        if (now - lastPoseSentMs < 48L) return
         lastPoseSentMs = now
         val obj = JSONObject()
             .put("t", "POSE")
@@ -298,21 +382,37 @@ class CoopMultiplayerManager(
         if (role != CoopRole.HOST || !isConnected) return
         val uri = hostedVideoUri ?: return
         val ip = hostIpAddress.ifEmpty { getLocalIpAddress() }
-        val streamUrl = "http://$ip:$HTTP_PORT/video?seq=$videoSyncSeq&u=${uri.hashCode()}"
-        val obj = JSONObject()
-            .put("t", "VIDEO")
-            .put("url", streamUrl)
-            .put("title", hostedVideoTitle)
-            .put("pos", hostedVideoPosMs)
-            .put("play", hostedVideoPlaying)
-            .put("aspect", hostedVideoAspect.toDouble())
-            .put("seq", videoSyncSeq)
-        sendJson(obj)
+        // STABLE URL per video ID — NEVER reloads during heartbeat sync!
+        val streamUrl = "http://$ip:$HTTP_PORT/video?vid=${uri.hashCode()}"
+        sendJson(
+            JSONObject()
+                .put("t", "VIDEO")
+                .put("url", streamUrl)
+                .put("title", hostedVideoTitle)
+                .put("pos", hostedVideoPosMs)
+                .put("play", hostedVideoPlaying)
+                .put("aspect", hostedVideoAspect.toDouble())
+        )
+    }
+
+    private fun pushHostedAudioSync() {
+        if (role != CoopRole.HOST || !isConnected) return
+        val uri = hostedAudioUri ?: return
+        val ip = hostIpAddress.ifEmpty { getLocalIpAddress() }
+        val streamUrl = "http://$ip:$HTTP_PORT/audio?aid=${uri.hashCode()}"
+        sendJson(
+            JSONObject()
+                .put("t", "AUDIO")
+                .put("url", streamUrl)
+                .put("title", hostedAudioTitle)
+                .put("pos", hostedAudioPosMs)
+                .put("play", hostedAudioPlaying)
+        )
     }
 
     private fun pushHostPhotoManifest() {
         if (role != CoopRole.HOST || !isConnected) return
-        val list = getHostPhotos().take(40)
+        val list = getHostPhotos().take(48)
         val ip = hostIpAddress.ifEmpty { getLocalIpAddress() }
         val arr = JSONArray()
         for (i in list.indices) {
@@ -323,25 +423,36 @@ class CoopMultiplayerManager(
                     .put("title", item.title)
                     .put("w", item.width)
                     .put("h", item.height)
-                    .put("url", "http://$ip:$HTTP_PORT/photo/$i")
+                    .put("url", "http://$ip:$HTTP_PORT/photo/$i?id=${item.id}")
             )
         }
         sendJson(JSONObject().put("t", "PHOTOS").put("items", arr))
     }
 
+    private fun runPingLoop() {
+        while (running && isConnected && role == CoopRole.GUEST) {
+            try {
+                sendJson(JSONObject().put("t", "PING").put("ts", System.currentTimeMillis()))
+                Thread.sleep(2500L)
+            } catch (_: Throwable) {
+                break
+            }
+        }
+    }
+
     private fun runTcpHostServer() {
         try {
-            val srv = ServerSocket(TCP_PORT)
+            val srv = ServerSocket()
+            srv.reuseAddress = true
+            srv.bind(java.net.InetSocketAddress(TCP_PORT))
             tcpServer = srv
             while (running) {
                 val client = srv.accept()
                 client.tcpNoDelay = true
-                // Accept 1 peer cleanly at a time
+                client.keepAlive = true
                 try { activeSocket?.close() } catch (_: Throwable) {}
                 attachActiveSocket(client)
                 sendJson(JSONObject().put("t", "HELLO").put("name", localPlayerName))
-                pushHostPhotoManifest()
-                if (hostedVideoUri != null) pushHostedVideoSync()
                 ioPool.execute { readSocketLoop(client) }
             }
         } catch (_: Throwable) {
@@ -387,6 +498,22 @@ class CoopMultiplayerManager(
                 "HELLO" -> {
                     peerName = obj.optString("name", "Friend").take(14)
                     onStatusChanged(role, true, "Co-op with $peerName")
+                    // Once Guest says HELLO, Host reliably pushes Photos + Active Video + Active Audio!
+                    if (role == CoopRole.HOST) {
+                        pushHostPhotoManifest()
+                        if (hostedVideoUri != null) pushHostedVideoSync()
+                        if (hostedAudioUri != null) pushHostedAudioSync()
+                    }
+                }
+                "PING" -> {
+                    sendJson(JSONObject().put("t", "PONG").put("ts", obj.optLong("ts", 0L)))
+                }
+                "PONG" -> {
+                    val sent = obj.optLong("ts", 0L)
+                    if (sent > 0L) {
+                        val rtt = (System.currentTimeMillis() - sent).coerceIn(4L, 800L)
+                        halfRttMs = (halfRttMs * 3L + rtt / 2L) / 4L
+                    }
                 }
                 "POSE" -> {
                     val roomName = obj.optString("room", "LOBBY")
@@ -410,13 +537,28 @@ class CoopMultiplayerManager(
                     val url = obj.optString("url", "")
                     if (url.isNotEmpty()) {
                         onRemoteVideoSync(
-                            RemoteVideoSync(
+                            RemoteMediaSync(
                                 streamUrl = url,
                                 title = obj.optString("title", "Shared Video"),
                                 positionMs = obj.optLong("pos", 0L),
                                 playing = obj.optBoolean("play", false),
                                 aspectRatio = obj.optDouble("aspect", 1.77).toFloat(),
-                                seq = obj.optLong("seq", 0L)
+                                estimatedLatencyMs = halfRttMs
+                            )
+                        )
+                    }
+                }
+                "AUDIO" -> {
+                    val url = obj.optString("url", "")
+                    if (url.isNotEmpty()) {
+                        onRemoteAudioSync(
+                            RemoteMediaSync(
+                                streamUrl = url,
+                                title = obj.optString("title", "Shared Song"),
+                                positionMs = obj.optLong("pos", 0L),
+                                playing = obj.optBoolean("play", false),
+                                aspectRatio = 1f,
+                                estimatedLatencyMs = halfRttMs
                             )
                         )
                     }
@@ -425,6 +567,14 @@ class CoopMultiplayerManager(
                     val door = obj.optString("d", "")
                     val open = obj.optBoolean("o", false)
                     if (door.isNotEmpty()) onRemoteDoorSync(door, open)
+                }
+                "CHAT" -> {
+                    val msg = obj.optString("msg", "").trim()
+                    val from = obj.optString("from", peerName)
+                    if (msg.isNotEmpty()) onRemoteChatReceived(from, msg)
+                }
+                "DRAW" -> {
+                    onRemoteDrawEvent(obj)
                 }
                 "PHOTOS" -> {
                     val arr = obj.optJSONArray("items") ?: return
@@ -467,11 +617,16 @@ class CoopMultiplayerManager(
                     val ip = getLocalIpAddress()
                     hostIpAddress = ip
                     val payload = "SAMU_COOP|$localPlayerName|$ip|$TCP_PORT|$HTTP_PORT".toByteArray(Charsets.UTF_8)
-                    val pkt = DatagramPacket(payload, payload.size, InetAddress.getByName("255.255.255.255"), UDP_PORT)
-                    sock.send(pkt)
+                    for (addr in collectBroadcastAddresses()) {
+                        try {
+                            val pkt = DatagramPacket(payload, payload.size, addr, UDP_PORT)
+                            sock.send(pkt)
+                        } catch (_: Throwable) {
+                        }
+                    }
                 } catch (_: Throwable) {
                 }
-                Thread.sleep(1200L)
+                Thread.sleep(950L)
             }
         } catch (_: Throwable) {
         } finally {
@@ -479,13 +634,16 @@ class CoopMultiplayerManager(
         }
     }
 
-    // Ultra-lightweight HTTP Server with full Range support for live Video Streaming + Shared Photos!
     private fun runHttpMediaServer() {
         try {
-            val srv = ServerSocket(HTTP_PORT)
+            val srv = ServerSocket()
+            srv.reuseAddress = true
+            srv.bind(java.net.InetSocketAddress(HTTP_PORT))
             httpServer = srv
             while (running) {
                 val client = srv.accept()
+                client.tcpNoDelay = true
+                try { client.sendBufferSize = 262144 } catch (_: Throwable) {}
                 ioPool.execute { handleHttpClient(client) }
             }
         } catch (_: Throwable) {
@@ -494,7 +652,7 @@ class CoopMultiplayerManager(
 
     private fun handleHttpClient(client: Socket) {
         try {
-            client.soTimeout = 10_000
+            client.soTimeout = 15_000
             val reader = BufferedReader(InputStreamReader(client.getInputStream()))
             val reqLine = reader.readLine() ?: return
             var rangeHeader: String? = null
@@ -509,7 +667,8 @@ class CoopMultiplayerManager(
             val out = client.getOutputStream()
 
             when {
-                path.startsWith("/video") -> serveHostedVideo(out, rangeHeader)
+                path.startsWith("/video") -> serveHostedUri(hostedVideoUri, "video/mp4", out, rangeHeader)
+                path.startsWith("/audio") -> serveHostedUri(hostedAudioUri, "audio/mpeg", out, rangeHeader)
                 path.startsWith("/photo/") -> {
                     val idx = path.removePrefix("/photo/").substringBefore('?').toIntOrNull() ?: -1
                     serveHostedPhoto(out, idx)
@@ -525,14 +684,13 @@ class CoopMultiplayerManager(
         }
     }
 
-    private fun serveHostedVideo(out: OutputStream, rangeHeader: String?) {
-        val uri = hostedVideoUri
+    private fun serveHostedUri(uri: Uri?, defaultMime: String, out: OutputStream, rangeHeader: String?) {
         if (uri == null) {
             out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".toByteArray())
             out.flush()
             return
         }
-        val mime = context.contentResolver.getType(uri) ?: "video/mp4"
+        val mime = context.contentResolver.getType(uri) ?: defaultMime
         context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
             val totalLen = pfd.statSize
             if (totalLen <= 0L) return
@@ -568,8 +726,8 @@ class CoopMultiplayerManager(
 
             FileInputStream(pfd.fileDescriptor).use { fis ->
                 if (start > 0L) fis.channel.position(start)
-                val bis = BufferedInputStream(fis, 65536)
-                val buf = ByteArray(65536)
+                val bis = BufferedInputStream(fis, 131072)
+                val buf = ByteArray(131072)
                 var remaining = contentLen
                 while (remaining > 0L && running) {
                     val toRead = min(buf.size.toLong(), remaining).toInt()
@@ -584,22 +742,24 @@ class CoopMultiplayerManager(
     }
 
     private fun serveHostedPhoto(out: OutputStream, index: Int) {
-        val item = getHostPhotos().getOrNull(index)
-        if (item == null) {
+        val cached = photoJpegCache.get(index)
+        val bytes = cached ?: synchronized(photoEncodeLock) {
+            photoJpegCache.get(index) ?: run {
+                val item = getHostPhotos().getOrNull(index) ?: return@run null
+                val bmp = MediaRepository.decodeWallBitmap(context, item, 720) ?: return@run null
+                val baos = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, 78, baos)
+                bmp.recycle()
+                val encoded = baos.toByteArray()
+                photoJpegCache.put(index, encoded)
+                encoded
+            }
+        }
+        if (bytes == null) {
             out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".toByteArray())
             out.flush()
             return
         }
-        val bmp = MediaRepository.decodeWallBitmap(context, item, 800)
-        if (bmp == null) {
-            out.write("HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n".toByteArray())
-            out.flush()
-            return
-        }
-        val baos = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)
-        bmp.recycle()
-        val bytes = baos.toByteArray()
         val headers = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
         out.write(headers.toByteArray(Charsets.UTF_8))
         out.write(bytes)

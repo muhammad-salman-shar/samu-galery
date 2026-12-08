@@ -23,6 +23,7 @@ enum class RoomType(val title: String, val subtitle: String) {
     AUDIO("Music Hub", "3D DJ Stage & spatial sound lounge"),
     DOCUMENTS("Documents Library", "3D reading hall & file archive"),
     APPS("App Lounge", "3D Cyber screen for YouTube, TikTok & Web Apps"),
+    DRAWING("Drawing Room", "Collaborative 3D whiteboard studio"),
     CUSTOM("Custom Room", "Your personal curated 3D wing")
 }
 

@@ -274,8 +274,8 @@ object MeshBuilder {
                 val p1 = ((st + 1) * ring + sl).toShort()
                 val p2 = (st * ring + sl + 1).toShort()
                 val p3 = ((st + 1) * ring + sl + 1).toShort()
-                inds.add(p0); inds.add(p1); inds.add(p2)
-                inds.add(p2); inds.add(p1); inds.add(p3)
+                inds.add(p0); inds.add(p2); inds.add(p1)
+                inds.add(p2); inds.add(p3); inds.add(p1)
             }
         }
         return GlMesh(verts.toFloatArray(), inds.toShortArray())
