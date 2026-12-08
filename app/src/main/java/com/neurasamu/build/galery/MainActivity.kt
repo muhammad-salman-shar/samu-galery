@@ -2,6 +2,7 @@ package com.neurasamu.build.galery
 
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -60,6 +61,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var exitCustomBtn: TextView
     private lateinit var fpsBtn: TextView
     private lateinit var dayBtn: TextView
+    private lateinit var coopBtn: TextView
     private lateinit var createRoomBtn: TextView
     private lateinit var windowBtn: TextView
     private lateinit var hideHudBtn: TextView
@@ -111,7 +113,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fullscreenVideoOverlay: FullscreenVideoOverlay
     private lateinit var customRoomOverlay: CustomRoomManagerOverlay
     private lateinit var appLoungeOverlay: AppLoungeOverlay
+    private lateinit var coopOverlay: CoopOverlay
+    private lateinit var coopManager: CoopMultiplayerManager
     private var lastAppPreviewMs = 0L
+    private var lastHostVideoPushMs = 0L
+    private var remoteHostPhotos: List<MediaItem> = emptyList()
+    private var remoteHostVideos: List<MediaItem> = emptyList()
+    private var lastRemoteStreamUrl: String = "" 
     private var isFullscreenVideo = false
     private var currentVideoW = 1920
     private var currentVideoH = 1080
@@ -276,7 +284,7 @@ class MainActivity : AppCompatActivity() {
             },
             onTogglePlayPause = { toggleCinemaPlayback() },
             onSeekDelta = { deltaMs -> seekCinemaBy(deltaMs) },
-            onSeekTo = { posMs -> cinemaPlayer?.seekTo(posMs.coerceAtLeast(0L)) },
+            onSeekTo = { posMs -> cinemaPlayer?.seekTo(posMs.coerceAtLeast(0L)); broadcastHostVideoState() },
             onSwitchVideo = { d -> switchCinemaVideo(d) },
             onSpeedChanged = { spd -> cinemaPlayer?.setPlaybackSpeed(spd) },
             getCurrentPosMs = { cinemaPlayer?.currentPosition ?: 0L },
@@ -297,12 +305,18 @@ class MainActivity : AppCompatActivity() {
             },
             onExitInteractive = {
                 scheduleAppWallPreview(120L)
+            },
+            onEnterInteractive = {
+                glView.queueEvent { renderer.snapCameraToAppScreen() }
             }
         )
         root.addView(
             appLoungeOverlay,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
+
+        // 7. 2-Player Co-op Engine & Overlay (Wi-Fi / Hotspot / Bluetooth Tethering)
+        initCoopMultiplayer(root)
 
         setContentView(root)
         setupBackNavigation()
@@ -342,6 +356,7 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
+                    coopOverlay.visibility == View.VISIBLE -> coopOverlay.close()
                     appLoungeOverlay.handleBack() -> {}
                     isFullscreenVideo -> fullscreenVideoOverlay.close()
                     lightboxOverlay.visibility == View.VISIBLE -> closeLightbox()
@@ -382,7 +397,7 @@ class MainActivity : AppCompatActivity() {
     private fun setupMultiTouchControls(view: View) {
         val joyMaxRadius = dp(58).toFloat()
         view.setOnTouchListener { v, event ->
-            if (appLoungeOverlay.isInteractiveOpen || isFullscreenVideo || lightboxOverlay.visibility == View.VISIBLE || customRoomOverlay.visibility == View.VISIBLE) {
+            if (coopOverlay.visibility == View.VISIBLE || appLoungeOverlay.isInteractiveOpen || isFullscreenVideo || lightboxOverlay.visibility == View.VISIBLE || customRoomOverlay.visibility == View.VISIBLE) {
                 return@setOnTouchListener false
             }
             if (mediaWindowOpen && event.actionMasked == MotionEvent.ACTION_DOWN) {
@@ -526,6 +541,15 @@ class MainActivity : AppCompatActivity() {
             }
         }
         topBar.addView(dayBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply { marginEnd = dp(4) })
+
+        coopBtn = makeChipButton("Co-op", 0xAA1F2F3C.toInt(), Color.parseColor("#7FD6A4")).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setOnClickListener {
+                closeMediaWindow()
+                coopOverlay.open()
+            }
+        }
+        topBar.addView(coopBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply { marginEnd = dp(4) })
 
         createRoomBtn = makeChipButton("+ Room", 0xAA26324A.toInt(), Color.parseColor("#7FE7FF")).apply {
             typeface = Typeface.DEFAULT_BOLD
@@ -675,7 +699,10 @@ class MainActivity : AppCompatActivity() {
                 override fun onStopTrackingTouch(sb: SeekBar?) {
                     cinemaUserSeeking = false
                     val dur = cinemaPlayer?.duration ?: 0L
-                    if (dur > 0L) cinemaPlayer?.seekTo((dur * (sb?.progress ?: 0)) / 1000L)
+                    if (dur > 0L) {
+                        cinemaPlayer?.seekTo((dur * (sb?.progress ?: 0)) / 1000L)
+                        broadcastHostVideoState()
+                    }
                 }
             })
         }
@@ -1539,6 +1566,7 @@ class MainActivity : AppCompatActivity() {
                     cinemaPlayBtn.text = if (isPlaying) "Pause" else "Play"
                     renderer.setVideoPlaybackActive(isPlaying, currentVideoIndex)
                     applyCinemaVolume()
+                    broadcastHostVideoState()
                 }
                 override fun onVideoSizeChanged(videoSize: VideoSize) {
                     if (videoSize.width > 0 && videoSize.height > 0) {
@@ -1617,6 +1645,7 @@ class MainActivity : AppCompatActivity() {
         player.playWhenReady = autoPlay
         renderer.setVideoPlaybackActive(autoPlay, safeIdx)
         if (isFullscreenVideo) fullscreenVideoOverlay.updateVideoInfo(item.title, item.width, item.height)
+        broadcastHostVideoState()
     }
 
     private fun switchCinemaVideo(delta: Int) {
@@ -1643,6 +1672,7 @@ class MainActivity : AppCompatActivity() {
         val dur = player.duration.coerceAtLeast(0L)
         val next = (player.currentPosition + deltaMs).coerceIn(0L, if (dur > 0L) dur else Long.MAX_VALUE)
         player.seekTo(next)
+        broadcastHostVideoState()
     }
 
     private fun prepareMusicTrack(autoPlay: Boolean) {
@@ -1701,6 +1731,13 @@ class MainActivity : AppCompatActivity() {
                 cinemaTimelineSeek.progress = ((pos * 1000L) / dur).toInt().coerceIn(0, 1000)
             }
             if (isFullscreenVideo) fullscreenVideoOverlay.updatePlaybackState(vp.isPlaying, pos, dur)
+            if (::coopManager.isInitialized && coopManager.role == CoopRole.HOST && coopManager.isConnected && vp.isPlaying) {
+                val now = System.currentTimeMillis()
+                if (now - lastHostVideoPushMs > 2800L) {
+                    lastHostVideoPushMs = now
+                    broadcastHostVideoState()
+                }
+            }
         }
         musicPlayer?.let { ap ->
             val pos = ap.currentPosition.coerceAtLeast(0L)
@@ -1767,7 +1804,9 @@ class MainActivity : AppCompatActivity() {
             videos = loadedVideos
             audios = loadedAudios
             documents = loadedDocs
-            renderer.setMedia(loadedPhotos, loadedVideos, loadedAudios, loadedDocs)
+            val photosToShow = if (::coopManager.isInitialized && coopManager.role == CoopRole.GUEST && remoteHostPhotos.isNotEmpty()) remoteHostPhotos else loadedPhotos
+            val videosToShow = if (::coopManager.isInitialized && coopManager.role == CoopRole.GUEST && remoteHostVideos.isNotEmpty()) remoteHostVideos else loadedVideos
+            renderer.setMedia(photosToShow, videosToShow, loadedAudios, loadedDocs)
             if (renderer.currentRoom == RoomType.VIDEOS && cinemaPlayer?.playbackState == Player.STATE_IDLE) {
                 prepareCinemaVideo(autoPlay = false)
             }
@@ -1832,7 +1871,149 @@ class MainActivity : AppCompatActivity() {
         lightboxBitmap?.recycle()
         lightboxBitmap = null
         thumbCache.evictAll()
+        if (::coopManager.isInitialized) coopManager.release()
         appLoungeOverlay.release()
         renderer.release()
+    }
+
+    private fun initCoopMultiplayer(root: FrameLayout) {
+        coopManager = CoopMultiplayerManager(
+            context = this,
+            getHostPhotos = { photos },
+            onStatusChanged = { role, connected, msg ->
+                runOnUiThread {
+                    coopOverlay.updateStatus(role, connected, msg)
+                    renderer.setCoopState(role)
+                    coopBtn.text = when {
+                        connected -> "Co-op ●"
+                        role == CoopRole.HOST -> "Hosting"
+                        else -> "Co-op"
+                    }
+                    coopBtn.setTextColor(
+                        if (connected) Color.parseColor("#00FFAA")
+                        else if (role == CoopRole.HOST) Color.parseColor("#F0C987")
+                        else Color.parseColor("#7FD6A4")
+                    )
+                    if (role == CoopRole.NONE) {
+                        // Restore local gallery cleanly after leaving Co-op
+                        remoteHostPhotos = emptyList()
+                        remoteHostVideos = emptyList()
+                        lastRemoteStreamUrl = ""
+                        renderer.setMedia(photos, videos, audios, documents)
+                    }
+                }
+            },
+            onPeerAvatarUpdated = { avatar ->
+                renderer.setPeerAvatarState(avatar)
+            },
+            onRemoteVideoSync = { sync ->
+                runOnUiThread { applyRemoteVideoSync(sync) }
+            },
+            onRemoteDoorSync = { doorName, isOpen ->
+                glView.queueEvent { renderer.applyRemoteDoorState(doorName, isOpen) }
+            },
+            onRemoteHostPhotosReceived = { metas ->
+                runOnUiThread {
+                    // Guest sees ONLY the Host's streamed Photos Gallery!
+                    remoteHostPhotos = metas.map { m ->
+                        MediaItem(
+                            id = 8_500_000_000L + m.index,
+                            uri = Uri.parse(m.url),
+                            title = m.title,
+                            isVideo = false,
+                            width = m.width,
+                            height = m.height
+                        )
+                    }
+                    val vids = if (remoteHostVideos.isNotEmpty()) remoteHostVideos else videos
+                    renderer.setMedia(remoteHostPhotos, vids, audios, documents)
+                    Toast.makeText(this, "Synced ${remoteHostPhotos.size} photos from Host!", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onHostDiscovered = { hosts ->
+                runOnUiThread { coopOverlay.renderDiscoveredHosts(hosts) }
+            }
+        )
+
+        renderer.onLocalPoseChanged = { x, y, z, yaw, pitch, room, seated, moving ->
+            coopManager.sendPlayerPose(x, y, z, yaw, pitch, room, seated, moving)
+        }
+        renderer.onLocalDoorToggled = { doorName, isOpen ->
+            coopManager.sendDoorState(doorName, isOpen)
+        }
+
+        coopOverlay = CoopOverlay(
+            context = this,
+            onStartHost = { name ->
+                coopManager.startHosting(name)
+                broadcastHostVideoState()
+            },
+            onJoinIp = { ip, name ->
+                coopManager.joinHost(ip, name)
+            },
+            onStartScan = { coopManager.startDiscoveryScan() },
+            onStopScan = { coopManager.stopDiscoveryScan() },
+            onDisconnect = { coopManager.stopSession() },
+            onSyncVideoNow = { broadcastHostVideoState() },
+            getLocalIp = { coopManager.getLocalIpAddress() },
+            getDefaultName = { coopManager.localPlayerName }
+        )
+        root.addView(
+            coopOverlay,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+    }
+
+    private fun broadcastHostVideoState() {
+        if (!::coopManager.isInitialized || coopManager.role != CoopRole.HOST) return
+        val list = renderer.getActiveVideoList()
+        val item = list.getOrNull(currentVideoIndex) ?: return
+        val uri = item.uri ?: return
+        val player = cinemaPlayer
+        val pos = player?.currentPosition?.coerceAtLeast(0L) ?: 0L
+        val playing = player?.isPlaying == true
+        val aspect = if (currentVideoW > 0 && currentVideoH > 0) {
+            currentVideoW.toFloat() / currentVideoH.toFloat()
+        } else item.aspectRatio
+        coopManager.updateHostedVideo(uri, item.title, pos, playing, aspect)
+    }
+
+    private fun applyRemoteVideoSync(sync: RemoteVideoSync) {
+        if (coopManager.role != CoopRole.GUEST) return
+        val player = cinemaPlayer ?: return
+        val remoteItem = MediaItem(
+            id = 8_800_000_000L + sync.seq,
+            uri = Uri.parse(sync.streamUrl),
+            title = sync.title,
+            isVideo = true,
+            width = 1920,
+            height = (1920f / sync.aspectRatio.coerceIn(0.45f, 2.4f)).toInt()
+        )
+        remoteHostVideos = listOf(remoteItem)
+        currentVideoIndex = 0
+        val photosToShow = if (remoteHostPhotos.isNotEmpty()) remoteHostPhotos else photos
+        renderer.setMedia(photosToShow, remoteHostVideos, audios, documents)
+        renderer.setVideoAspectRatio(sync.aspectRatio)
+        cinemaTitleText.text = "LIVE · ${sync.title}"
+
+        if (sync.streamUrl != lastRemoteStreamUrl) {
+            lastRemoteStreamUrl = sync.streamUrl
+            player.setMediaItem(ExoMediaItem.fromUri(sync.streamUrl))
+            player.prepare()
+            if (sync.positionMs > 0L) player.seekTo(sync.positionMs)
+            applyCinemaVolume()
+            player.playWhenReady = sync.playing
+            renderer.setVideoPlaybackActive(sync.playing, 0)
+            Toast.makeText(this, "Live Cinema: ${sync.title}", Toast.LENGTH_SHORT).show()
+        } else {
+            val drift = abs(player.currentPosition - sync.positionMs)
+            if (drift > 1800L) {
+                player.seekTo(sync.positionMs)
+            }
+            if (player.playWhenReady != sync.playing) {
+                player.playWhenReady = sync.playing
+            }
+            renderer.setVideoPlaybackActive(sync.playing, 0)
+        }
     }
 }

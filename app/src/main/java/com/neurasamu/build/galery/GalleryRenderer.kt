@@ -102,6 +102,21 @@ class GalleryRenderer(
     @Volatile private var appScreenTitle = "YouTube"
     @Volatile private var appScreenPortrait = false
 
+    // 2-Player Co-op Humanoid Avatar & Sync
+    private val avatarRenderer = AvatarRenderer()
+    var onLocalPoseChanged: ((x: Float, y: Float, z: Float, yaw: Float, pitch: Float, room: RoomType, seated: Boolean, moving: Boolean) -> Unit)? = null
+    var onLocalDoorToggled: ((doorName: String, isOpen: Boolean) -> Unit)? = null
+    @Volatile private var coopRole: CoopRole = CoopRole.NONE
+    @Volatile private var peerTargetState: PeerAvatarState = PeerAvatarState()
+    private var peerRenderX = 0f
+    private var peerRenderZ = 2f
+    private var peerRenderYaw = 0f
+    private var peerRenderPitch = 0f
+    private var peerWalkPhase = 0f
+    private var peerNameTexId = 0
+    private var peerNameTexLabel = ""
+    private var peerPoseInitialized = false
+
     // Dynamic custom-door nameplate textures
     private val doorSignTextures = ConcurrentHashMap<String, Int>()
     private val activeDoorPlacements = ArrayList<DoorPlacement>()
@@ -361,22 +376,79 @@ class GalleryRenderer(
         }
     }
 
-    fun toggleCinemaGate() { cinemaDoorWantedOpen = !cinemaDoorWantedOpen }
-    fun togglePhotosGate() { photosDoorWantedOpen = !photosDoorWantedOpen }
-    fun toggleAudioGate() { audioDoorWantedOpen = !audioDoorWantedOpen }
-    fun toggleDocsGate() { docsDoorWantedOpen = !docsDoorWantedOpen }
+    fun toggleCinemaGate() {
+        cinemaDoorWantedOpen = !cinemaDoorWantedOpen
+        onLocalDoorToggled?.invoke("CINEMA", cinemaDoorWantedOpen)
+    }
+    fun togglePhotosGate() {
+        photosDoorWantedOpen = !photosDoorWantedOpen
+        onLocalDoorToggled?.invoke("PHOTOS", photosDoorWantedOpen)
+    }
+    fun toggleAudioGate() {
+        audioDoorWantedOpen = !audioDoorWantedOpen
+        onLocalDoorToggled?.invoke("AUDIO", audioDoorWantedOpen)
+    }
+    fun toggleDocsGate() {
+        docsDoorWantedOpen = !docsDoorWantedOpen
+        onLocalDoorToggled?.invoke("DOCS", docsDoorWantedOpen)
+    }
+
+    fun applyRemoteDoorState(doorName: String, isOpen: Boolean) {
+        when (doorName) {
+            "CINEMA" -> cinemaDoorWantedOpen = isOpen
+            "PHOTOS" -> photosDoorWantedOpen = isOpen
+            "AUDIO" -> audioDoorWantedOpen = isOpen
+            "DOCS" -> docsDoorWantedOpen = isOpen
+        }
+    }
+
+    fun setCoopState(role: CoopRole) {
+        coopRole = role
+        if (role == CoopRole.NONE) {
+            peerTargetState = PeerAvatarState(connected = false)
+            peerPoseInitialized = false
+        }
+    }
+
+    fun setPeerAvatarState(state: PeerAvatarState) {
+        if (!state.connected) {
+            peerPoseInitialized = false
+        }
+        peerTargetState = state
+    }
+
+    fun snapCameraToAppScreen() {
+        if (currentRoom == RoomType.APPS) {
+            velX = 0f; velZ = 0f
+            camX = 30.2f; camZ = 0f
+            camYaw = -(PI * 0.5).toFloat()
+            camPitch = 0.07f
+        }
+    }
 
     fun sitOnSofa() {
         isSeated = true
         velX = 0f; velZ = 0f
-        camX = 0f; camZ = -10.35f
-        camYaw = 0f; camPitch = 0.06f
+        // Smart 2-player sofa seating: Host & Guest sit side-by-side so they clearly see each other!
+        val peer = peerTargetState
+        val seatX = when {
+            !peer.connected -> 0f
+            peer.isSeated && peer.x < 0f -> 0.85f
+            peer.isSeated && peer.x >= 0f -> -0.85f
+            coopRole == CoopRole.GUEST -> 0.85f
+            else -> -0.85f
+        }
+        camX = seatX
+        camZ = -10.18f
+        camYaw = 0f
+        camPitch = 0.06f
     }
 
     fun standUpFromSofa() {
         if (!isSeated) return
         isSeated = false
-        camX = 0f; camZ = -8.75f
+        camX = camX.coerceIn(-1.2f, 1.2f)
+        camZ = -8.75f
     }
 
     fun teleportToRoom(room: RoomType) {
@@ -479,6 +551,8 @@ class GalleryRenderer(
             repeat = false
         )
         appScreenTexId = 0
+        peerNameTexId = 0
+        peerNameTexLabel = "" 
 
         setupVideoSurfaceTexture()
         loadedTextures.clear()
@@ -612,6 +686,9 @@ class GalleryRenderer(
             renderSwingingDoors()
         }
 
+        // Render connected Co-op friend's articulated 3D character!
+        renderPeerAvatar(dt, eyeY)
+
         updateContextualTarget(eyeY)
 
         fpsAccumSec += dt
@@ -636,6 +713,7 @@ class GalleryRenderer(
     private fun updateMovement(dt: Float) {
         if (isSeated) {
             velX = 0f; velZ = 0f
+            onLocalPoseChanged?.invoke(camX, seatEyeHeight, camZ, camYaw, camPitch, currentRoom, true, false)
             return
         }
 
@@ -659,6 +737,7 @@ class GalleryRenderer(
         if (activeCustomFolder == null) {
             updateCurrentRoomIfChanged(force = false)
         }
+        onLocalPoseChanged?.invoke(camX, seatEyeHeight, camZ, camYaw, camPitch, currentRoom, isSeated, spd > 0.25f)
     }
 
     private fun applyConnectedCollision(nx: Float, nz: Float) {
@@ -2172,6 +2251,68 @@ class GalleryRenderer(
             GLES20.glDepthMask(true)
             GLES20.glDisable(GLES20.GL_BLEND)
         }
+    }
+
+    private fun renderPeerAvatar(dt: Float, eyeY: Float) {
+        val peer = peerTargetState
+        if (!peer.connected) return
+
+        if (!peerPoseInitialized) {
+            peerRenderX = peer.x
+            peerRenderZ = peer.z
+            peerRenderYaw = peer.yaw
+            peerRenderPitch = peer.pitch
+            peerPoseInitialized = true
+        } else {
+            val k = 1f - exp(-dt * 12f)
+            peerRenderX += (peer.x - peerRenderX) * k
+            peerRenderZ += (peer.z - peerRenderZ) * k
+            // Shortest-angle yaw interpolation
+            var dYaw = (peer.yaw - peerRenderYaw) % (2f * PI.toFloat())
+            if (dYaw > PI.toFloat()) dYaw -= 2f * PI.toFloat()
+            if (dYaw < -PI.toFloat()) dYaw += 2f * PI.toFloat()
+            peerRenderYaw += dYaw * k
+            peerRenderPitch += (peer.pitch - peerRenderPitch) * k
+        }
+
+        if (peer.isMoving && !peer.isSeated) {
+            peerWalkPhase += dt * 9.5f
+        } else {
+            peerWalkPhase *= (1f - min(1f, dt * 8f))
+        }
+
+        val dist = hypot(peerRenderX - camX, peerRenderZ - camZ)
+        if (dist > 28f) return
+
+        val isPeerHost = (coopRole == CoopRole.GUEST)
+        val wantLabel = "${peer.name}_${if (isPeerHost) "H" else "G"}"
+        if (peerNameTexId == 0 || peerNameTexLabel != wantLabel) {
+            if (peerNameTexId != 0) GLES20.glDeleteTextures(1, intArrayOf(peerNameTexId), 0)
+            val bmp = avatarRenderer.createNameplateBitmap(peer.name, isPeerHost)
+            peerNameTexId = uploadBitmapTexture(bmp, repeat = false)
+            bmp.recycle()
+            peerNameTexLabel = wantLabel
+        }
+
+        avatarRenderer.drawHumanoidAvatar(
+            shader = litShader,
+            vpMatrix = vpMatrix,
+            unitPlane = unitPlane,
+            unitBox = unitBox,
+            cylY = cylY,
+            sphere = sphere,
+            x = peerRenderX,
+            z = peerRenderZ,
+            yawRad = peerRenderYaw,
+            pitchRad = peerRenderPitch,
+            walkPhase = peerWalkPhase,
+            isSeated = peer.isSeated,
+            isMoving = peer.isMoving,
+            isHostPeer = isPeerHost,
+            camX = camX,
+            camZ = camZ,
+            nameplateTexId = peerNameTexId
+        )
     }
 
     fun release() {

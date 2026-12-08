@@ -21,6 +21,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.math.max
 import kotlin.math.min
 
@@ -399,6 +401,9 @@ object MediaRepository {
         if (item.uri == null) {
             return generateProceduralArt(item.proceduralIndex.coerceAtLeast(0), min(maxDim, 900), item.aspectRatio)
         }
+        if (item.uri.scheme?.startsWith("http", ignoreCase = true) == true) {
+            return decodeHttpImage(item.uri.toString(), maxDim)
+        }
         return try {
             if (item.isVideo) {
                 decodeVideoPoster(context, item.uri, min(maxDim, 900))
@@ -419,6 +424,9 @@ object MediaRepository {
         }
         if (item.uri == null) {
             return generateProceduralArt(item.proceduralIndex.coerceAtLeast(0), sizePx, 1f)
+        }
+        if (item.uri.scheme?.startsWith("http", ignoreCase = true) == true) {
+            return decodeHttpImage(item.uri.toString(), sizePx)
         }
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -443,6 +451,9 @@ object MediaRepository {
         }
         if (item.uri == null) {
             return generateProceduralArt(item.proceduralIndex.coerceAtLeast(0), 1024, item.aspectRatio)
+        }
+        if (item.uri.scheme?.startsWith("http", ignoreCase = true) == true) {
+            return decodeHttpImage(item.uri.toString(), maxDim)
         }
         return try {
             decodeExactAspectImage(context, item.uri, maxDim)
@@ -598,6 +609,26 @@ object MediaRepository {
             BitmapFactory.decodeStream(it, null, decodeOpts)
         } ?: return null
         return scaleDown(raw, maxDim)
+    }
+
+    private fun decodeHttpImage(urlStr: String, maxDim: Int): Bitmap? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 4500
+                readTimeout = 6000
+                doInput = true
+            }
+            if (conn.responseCode != 200) return null
+            conn.inputStream.use { stream ->
+                val raw = BitmapFactory.decodeStream(stream) ?: return null
+                scaleDown(raw, maxDim)
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
     }
 
     private fun scaleDown(src: Bitmap, maxDim: Int): Bitmap {

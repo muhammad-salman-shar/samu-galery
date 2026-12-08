@@ -30,7 +30,8 @@ import kotlin.math.min
 class AppLoungeOverlay(
     private val context: Context,
     private val onAppChanged: (WebAppEntry) -> Unit,
-    private val onExitInteractive: () -> Unit
+    private val onExitInteractive: () -> Unit,
+    private val onEnterInteractive: (() -> Unit)? = null
 ) : FrameLayout(context) {
 
     val defaultApps = listOf(
@@ -54,6 +55,7 @@ class AppLoungeOverlay(
     var isInteractiveOpen: Boolean = false
         private set
 
+    private val screenFrameCol: LinearLayout
     private val webContainer: FrameLayout
     private val webView: WebView
     private val titleText: TextView
@@ -62,38 +64,45 @@ class AppLoungeOverlay(
     private var hasLoadedInitialUrl = false
 
     init {
-        setBackgroundColor(0xEE07080E.toInt())
-        // Keep offscreen at alpha=0 when not in interactive mode so WebView still renders frames for 3D wall preview!
+        // Transparent background so the 3D App Lounge walls & glowing RGB speakers remain visible around the screen!
+        setBackgroundColor(Color.TRANSPARENT)
         alpha = 0f
         translationX = 10000f
         isClickable = false
         isFocusable = false
 
-        val mainCol = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+        // Tapping outside the framed 3D screen returns smoothly to 3D walking
+        setOnClickListener {
+            if (isInteractiveOpen) exitInteractiveMode()
         }
 
-        // Top Interactive App Control Bar
+        screenFrameCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            isClickable = true
+            isFocusable = true
+            background = makePillBg(0xD80A0C14.toInt(), 0xAA00E5FF.toInt(), dp(14).toFloat())
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+
+        // Compact floating bezel bar right on top of the 3D screen frame
         val topBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = makePillBg(0xFF121522.toInt(), 0x7700E5FF.toInt(), dp(14).toFloat())
-            setPadding(dp(10), dp(6), dp(8), dp(6))
+            setPadding(dp(4), dp(2), dp(4), dp(5))
         }
 
-        val exitBtn = makeBtn("← Exit Screen", 0xFFD8AB5C.toInt(), Color.parseColor("#181208")).apply {
+        val exitBtn = makeBtn("← Walk", 0xFFD8AB5C.toInt(), Color.parseColor("#181208")).apply {
             typeface = Typeface.DEFAULT_BOLD
             setOnClickListener { exitInteractiveMode() }
         }
         titleText = TextView(context).apply {
             text = activeApp.name
             setTextColor(Color.parseColor("#F4EFE4"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(10), 0, dp(8), 0)
+            setPadding(dp(8), 0, dp(6), 0)
         }
         val backWebBtn = makeBtn("◀", 0xAA222638.toInt(), Color.WHITE).apply {
             setOnClickListener { if (webView.canGoBack()) webView.goBack() }
@@ -104,30 +113,29 @@ class AppLoungeOverlay(
         val reloadBtn = makeBtn("↻", 0xAA222638.toInt(), Color.WHITE).apply {
             setOnClickListener { webView.reload() }
         }
-        ratioBtn = makeBtn("16:9 Wide", 0xAA222638.toInt(), Color.parseColor("#6CEEFF")).apply {
+        ratioBtn = makeBtn("16:9", 0xAA222638.toInt(), Color.parseColor("#6CEEFF")).apply {
             setOnClickListener { toggleScreenRatio() }
         }
 
-        topBar.addView(exitBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)))
+        topBar.addView(exitBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)))
         topBar.addView(titleText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        topBar.addView(backWebBtn, LinearLayout.LayoutParams(dp(34), dp(32)).apply { marginEnd = dp(4) })
-        topBar.addView(fwdWebBtn, LinearLayout.LayoutParams(dp(34), dp(32)).apply { marginEnd = dp(4) })
-        topBar.addView(reloadBtn, LinearLayout.LayoutParams(dp(34), dp(32)).apply { marginEnd = dp(4) })
-        topBar.addView(ratioBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)))
-        mainCol.addView(topBar)
+        topBar.addView(backWebBtn, LinearLayout.LayoutParams(dp(28), dp(26)).apply { marginEnd = dp(3) })
+        topBar.addView(fwdWebBtn, LinearLayout.LayoutParams(dp(28), dp(26)).apply { marginEnd = dp(3) })
+        topBar.addView(reloadBtn, LinearLayout.LayoutParams(dp(28), dp(26)).apply { marginEnd = dp(3) })
+        topBar.addView(ratioBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)))
+        screenFrameCol.addView(topBar)
 
         loadingBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             visibility = View.GONE
         }
-        mainCol.addView(loadingBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)).apply {
-            topMargin = dp(4)
+        screenFrameCol.addView(loadingBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(2)).apply {
+            bottomMargin = dp(3)
         })
 
-        // Framed App Viewport (supports full swipe, pinch-to-zoom, long-press hold, click & keyboard!)
+        // Framed 3D-Matched App Screen (never hijacks full screen!)
         webContainer = FrameLayout(context).apply {
-            background = makePillBg(0xFF000000.toInt(), 0x8800E5FF.toInt(), dp(12).toFloat())
-            setPadding(dp(2), dp(2), dp(2), dp(2))
+            setBackgroundColor(Color.parseColor("#0B0C11"))
         }
 
         webView = createConfiguredWebView()
@@ -135,17 +143,12 @@ class AppLoungeOverlay(
             webView,
             LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
+        screenFrameCol.addView(webContainer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        val stageHolder = FrameLayout(context)
-        stageHolder.addView(
-            webContainer,
-            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER)
+        addView(
+            screenFrameCol,
+            LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
         )
-        mainCol.addView(stageHolder, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
-            topMargin = dp(6)
-        })
-
-        addView(mainCol, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -179,6 +182,10 @@ class AppLoungeOverlay(
                     } else {
                         loadingBar.visibility = View.GONE
                     }
+                }
+                // Prevent YouTube/web videos from breaking out into full-screen mobile mode
+                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                    callback?.onCustomViewHidden()
                 }
             }
         }
@@ -233,6 +240,7 @@ class AppLoungeOverlay(
         isClickable = true
         isFocusable = true
         updateViewportAspect()
+        onEnterInteractive?.invoke()
         webView.requestFocus()
     }
 
@@ -251,41 +259,49 @@ class AppLoungeOverlay(
         onAppChanged(activeApp)
         Toast.makeText(
             context,
-            if (isPortraitScreen) "Screen: Portrait (9:16)" else "Screen: Widescreen (16:9)",
+            if (isPortraitScreen) "3D Screen: Portrait (9:16)" else "3D Screen: Widescreen (16:9)",
             Toast.LENGTH_SHORT
         ).show()
     }
 
+    // Keep framed inside the 3D screen zone so speakers & room walls always remain visible!
     private fun updateViewportAspect() {
-        ratioBtn.text = if (isPortraitScreen) "9:16 Tall" else "16:9 Wide"
+        ratioBtn.text = if (isPortraitScreen) "9:16" else "16:9"
         post {
-            val parentW = (webContainer.parent as? View)?.width ?: resources.displayMetrics.widthPixels
-            val parentH = (webContainer.parent as? View)?.height ?: resources.displayMetrics.heightPixels
-            if (parentW <= 0 || parentH <= 0) return@post
-            val lp = webContainer.layoutParams as LayoutParams
+            val totalW = if (width > 0) width else resources.displayMetrics.widthPixels
+            val totalH = if (height > 0) height else resources.displayMetrics.heightPixels
+            if (totalW <= 0 || totalH <= 0) return@post
+
+            val lp = screenFrameCol.layoutParams as LayoutParams
+            val targetH: Int
+            val targetW: Int
             if (isPortraitScreen) {
-                val targetW = min(parentW, (parentH * 0.56f).toInt().coerceAtLeast(dp(220)))
-                lp.width = targetW
-                lp.height = parentH
+                targetH = (totalH * 0.72f).toInt().coerceAtLeast(dp(240))
+                targetW = min((totalW * 0.44f).toInt(), (targetH * 0.60f).toInt()).coerceAtLeast(dp(200))
             } else {
-                lp.width = ViewGroup.LayoutParams.MATCH_PARENT
-                lp.height = ViewGroup.LayoutParams.MATCH_PARENT
+                targetH = (totalH * 0.64f).toInt().coerceAtLeast(dp(210))
+                targetW = min((totalW * 0.66f).toInt(), (targetH * 1.68f).toInt()).coerceAtLeast(dp(260))
             }
+            lp.width = targetW
+            lp.height = targetH
             lp.gravity = Gravity.CENTER
-            webContainer.layoutParams = lp
+            lp.topMargin = dp(18)
+            screenFrameCol.layoutParams = lp
         }
     }
 
-    // Captures a lightweight live preview bitmap for the 3D wall screen inside App Lounge!
-    fun captureWallPreviewBitmap(targetW: Int = 512, targetH: Int = 288): Bitmap? {
+    // Match preview capture aspect ratio to 9:16 or 16:9 so 3D wall screen is sharp & never stretched!
+    fun captureWallPreviewBitmap(targetW: Int = 0, targetH: Int = 0): Bitmap? {
         if (!hasLoadedInitialUrl) return null
         val vw = webView.width
         val vh = webView.height
         if (vw <= 10 || vh <= 10) return null
+        val outW = if (targetW > 0) targetW else if (isPortraitScreen) 320 else 576
+        val outH = if (targetH > 0) targetH else if (isPortraitScreen) 544 else 324
         return try {
-            val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
-            canvas.scale(targetW.toFloat() / vw.toFloat(), targetH.toFloat() / vh.toFloat())
+            canvas.scale(outW.toFloat() / vw.toFloat(), outH.toFloat() / vh.toFloat())
             webView.draw(canvas)
             bmp
         } catch (_: Throwable) {
@@ -303,7 +319,6 @@ class AppLoungeOverlay(
 
     fun onLeaveLoungeRoom() {
         if (isInteractiveOpen) exitInteractiveMode()
-        // Pause active web video/audio cleanly when walking out of App Lounge
         try {
             webView.evaluateJavascript(
                 "document.querySelectorAll('video,audio').forEach(m=>{try{m.pause();}catch(e){}});",
@@ -334,10 +349,10 @@ class AppLoungeOverlay(
         return TextView(context).apply {
             text = label
             setTextColor(fg)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             gravity = Gravity.CENTER
-            setPadding(dp(10), 0, dp(10), 0)
-            background = makePillBg(bg, 0x5500E5FF.toInt(), dp(14).toFloat())
+            setPadding(dp(8), 0, dp(8), 0)
+            background = makePillBg(bg, 0x5500E5FF.toInt(), dp(12).toFloat())
             isClickable = true
             isFocusable = true
         }
