@@ -2,6 +2,7 @@ package com.neurasamu.build.galery
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -47,8 +48,11 @@ enum class TargetType {
     PORTAL_APPS,
     PORTAL_DRAWING,
     PORTAL_LOBBY,
+    GATE_APPS,
+    GATE_DRAWING,
     APP_SCREEN,
     APP_SOFA_SIT,
+    CLASS_CHAIR_SIT,
     WHITEBOARD
 }
 
@@ -100,6 +104,16 @@ class GalleryRenderer(
     private var signAppsTexId = 0
     private var signDrawTexId = 0
     private var drawBoardTexId = 0
+    private var samuArtTexId = 0
+    @Volatile private var seatedChairIndex = -1
+    private val classChairPos = arrayOf(
+        floatArrayOf(30.78f, 14.55f),
+        floatArrayOf(30.78f, 17.00f),
+        floatArrayOf(30.78f, 19.45f),
+        floatArrayOf(27.78f, 14.55f),
+        floatArrayOf(27.78f, 17.00f),
+        floatArrayOf(27.78f, 19.45f)
+    )
     @Volatile private var pendingBoardBitmap: Bitmap? = null
 
     // Live 3D App Lounge Screen state + 3D-to-2D live projection callback
@@ -183,10 +197,14 @@ class GalleryRenderer(
     @Volatile private var photosDoorWantedOpen = false
     @Volatile private var audioDoorWantedOpen = false
     @Volatile private var docsDoorWantedOpen = false
+    @Volatile private var appDoorWantedOpen = false
+    @Volatile private var drawDoorWantedOpen = false
     private var cinemaDoorAngle = 0f
     private var photosDoorAngle = 0f
     private var audioDoorAngle = 0f
     private var docsDoorAngle = 0f
+    private var appDoorAngle = 0f
+    private var drawDoorAngle = 0f
 
     // Sofa sitting state
     @Volatile private var isSeated = false
@@ -431,6 +449,14 @@ class GalleryRenderer(
         docsDoorWantedOpen = !docsDoorWantedOpen
         onLocalDoorToggled?.invoke("DOCS", docsDoorWantedOpen)
     }
+    fun toggleAppGate() {
+        appDoorWantedOpen = !appDoorWantedOpen
+        onLocalDoorToggled?.invoke("APPS", appDoorWantedOpen)
+    }
+    fun toggleDrawGate() {
+        drawDoorWantedOpen = !drawDoorWantedOpen
+        onLocalDoorToggled?.invoke("DRAWING", drawDoorWantedOpen)
+    }
 
     fun applyRemoteDoorState(doorName: String, isOpen: Boolean) {
         when (doorName) {
@@ -438,6 +464,8 @@ class GalleryRenderer(
             "PHOTOS" -> photosDoorWantedOpen = isOpen
             "AUDIO" -> audioDoorWantedOpen = isOpen
             "DOCS" -> docsDoorWantedOpen = isOpen
+            "APPS" -> appDoorWantedOpen = isOpen
+            "DRAWING" -> drawDoorWantedOpen = isOpen
         }
     }
 
@@ -459,15 +487,31 @@ class GalleryRenderer(
     fun snapCameraToAppScreen() {
         if (currentRoom == RoomType.APPS) {
             velX = 0f; velZ = 0f
-            camX = 30.2f; camZ = 0f
+            if (!isSeated) {
+                camX = 30.65f; camZ = 0f
+            }
             camYaw = -(PI * 0.5).toFloat()
             camPitch = 0.07f
         }
     }
 
+    fun sitOnClassChair(chairIdx: Int) {
+        if (chairIdx !in classChairPos.indices) return
+        val pos = classChairPos[chairIdx]
+        isSeated = true
+        seatedInAppLounge = false
+        seatedChairIndex = chairIdx
+        velX = 0f; velZ = 0f
+        camX = pos[0]
+        camZ = pos[1]
+        camYaw = -(PI * 0.5).toFloat()
+        camPitch = 0.06f
+    }
+
     fun sitOnSofa() {
         isSeated = true
         seatedInAppLounge = false
+        seatedChairIndex = -1
         velX = 0f; velZ = 0f
         val peer = peerTargetState
         val seatX = when {
@@ -486,6 +530,7 @@ class GalleryRenderer(
     fun sitOnAppLoungeSofa() {
         isSeated = true
         seatedInAppLounge = true
+        seatedChairIndex = -1
         velX = 0f; velZ = 0f
         val peer = peerTargetState
         val seatZ = when {
@@ -504,7 +549,16 @@ class GalleryRenderer(
     fun standUpFromSofa() {
         if (!isSeated) return
         isSeated = false
-        if (seatedInAppLounge || currentRoom == RoomType.APPS) {
+        if (seatedChairIndex >= 0 || currentRoom == RoomType.DRAWING) {
+            val idx = seatedChairIndex
+            seatedChairIndex = -1
+            if (idx in classChairPos.indices) {
+                camX = (classChairPos[idx][0] - 0.85f).coerceIn(24.6f, 34.4f)
+                camZ = classChairPos[idx][1]
+            } else {
+                camX = 26.2f; camZ = 17.0f
+            }
+        } else if (seatedInAppLounge || currentRoom == RoomType.APPS) {
             seatedInAppLounge = false
             camX = 28.25f
             camZ = camZ.coerceIn(-1.2f, 1.2f)
@@ -619,6 +673,7 @@ class GalleryRenderer(
         )
         appScreenTexId = 0
         drawBoardTexId = 0
+        samuArtTexId = loadDrawableTexture(R.drawable.samu_gallery_art, 1024)
         peerNameTexId = 0
         peerNameTexLabel = ""
         peerChatTexId = 0
@@ -655,6 +710,8 @@ class GalleryRenderer(
         photosDoorAngle += ((if (photosDoorWantedOpen) 88f else 0f) - photosDoorAngle) * min(1f, dt * 6.5f)
         audioDoorAngle += ((if (audioDoorWantedOpen) 88f else 0f) - audioDoorAngle) * min(1f, dt * 6.5f)
         docsDoorAngle += ((if (docsDoorWantedOpen) 88f else 0f) - docsDoorAngle) * min(1f, dt * 6.5f)
+        appDoorAngle += ((if (appDoorWantedOpen) 88f else 0f) - appDoorAngle) * min(1f, dt * 6.5f)
+        drawDoorAngle += ((if (drawDoorWantedOpen) 88f else 0f) - drawDoorAngle) * min(1f, dt * 6.5f)
 
         val wantEye = if (isSeated) 1.24f else 1.68f
         seatEyeHeight += (wantEye - seatEyeHeight) * min(1f, dt * 8f)
@@ -763,13 +820,7 @@ class GalleryRenderer(
         // Render connected Co-op friend's articulated 3D character!
         renderPeerAvatar(dt, eyeY)
 
-        // Project 3D App Lounge screen corners into exact 2D screen pixels for live hardware video!
-        if (currentRoom == RoomType.APPS && activeCustomFolder == null) {
-            projectAppScreenTo2D()
-        } else if (lastAppProjVisible) {
-            lastAppProjVisible = false
-            onAppScreenProjected?.invoke(false, 0f, 0f, 0f, 0f, 0f)
-        }
+        // App Lounge TV stays locked inside the 3D wall frame (zero floating!)
 
         updateContextualTarget(eyeY)
 
@@ -828,6 +879,8 @@ class GalleryRenderer(
         val photosOpen = !inCustom && photosDoorAngle > 45f
         val audioOpen = !inCustom && audioDoorAngle > 45f
         val docsOpen = !inCustom && docsDoorAngle > 45f
+        val appOpen = !inCustom && appDoorAngle > 45f
+        val drawOpen = !inCustom && drawDoorAngle > 45f
 
         var x = nx
         var z = nz
@@ -839,6 +892,31 @@ class GalleryRenderer(
         val maxDocEndZ = docsFirstFrameZ() + docPairs * 4.4f + 2.0f
 
         when {
+            // CHECK DRAWING ROOM & APP LOUNGE FIRST (so Drawing Room Z=12..22 NEVER collides with Docs Z>6!)
+            camX > 22.0f && camZ > 10.0f -> {
+                if (x < 24.45f && abs(z - 17.0f) < 1.05f && drawOpen) {
+                    camX = -4.40f; camZ = 4.65f; camYaw = 0f
+                    updateCurrentRoomIfChanged(force = false)
+                    return
+                }
+                x = x.coerceIn(24.45f, 34.65f)
+                z = z.coerceIn(12.65f, 21.35f)
+            }
+            camX > 22.0f -> {
+                if (x < 24.45f && abs(z) < 1.05f && appOpen) {
+                    camX = 4.40f; camZ = 4.65f; camYaw = 0f
+                    updateCurrentRoomIfChanged(force = false)
+                    return
+                }
+                x = x.coerceIn(24.45f, 34.3f)
+                z = z.coerceIn(-4.95f, 4.95f)
+                if (x in 29.15f..30.55f && z in -1.95f..1.95f) {
+                    if (abs(camX - 29.15f) < abs(camX - 30.55f)) x = 29.15f else x = 30.55f
+                }
+                if (x in 31.15f..32.35f && z in -1.25f..1.25f) {
+                    if (abs(camX - 31.15f) < abs(camX - 32.35f)) x = 31.15f else x = 32.35f
+                }
+            }
             camZ < -6.0f -> {
                 if (z > -6.35f) {
                     if (cinemaOpen && abs(x) < 0.92f) x = x.coerceIn(-0.92f, 0.92f) else z = -6.35f
@@ -872,33 +950,6 @@ class GalleryRenderer(
                     x = x.coerceIn(maxPhotoEndX, -6.35f)
                 }
             }
-            camX > 22.0f && camZ > 10.0f -> {
-                // Inside 3D Drawing Room (X in [24, 36], Z in [12, 22])
-                if (x < 24.45f && abs(z - 17.0f) < 1.05f) {
-                    camX = -4.40f; camZ = 4.55f; camYaw = 0f
-                    updateCurrentRoomIfChanged(force = false)
-                    return
-                }
-                x = x.coerceIn(24.45f, 34.6f)
-                z = z.coerceIn(12.55f, 21.45f)
-            }
-            camX > 22.0f -> {
-                // Inside 3D App Lounge (X in [24, 36], Z in [-5.5, 5.5])
-                if (x < 24.45f && abs(z) < 1.05f) {
-                    camX = 4.40f; camZ = 4.55f; camYaw = 0f
-                    updateCurrentRoomIfChanged(force = false)
-                    return
-                }
-                x = x.coerceIn(24.45f, 34.3f)
-                z = z.coerceIn(-4.95f, 4.95f)
-                // Keep outside App Lounge Sofa & Coffee Table footprint
-                if (x in 29.15f..30.55f && z in -1.95f..1.95f) {
-                    if (abs(camX - 29.15f) < abs(camX - 30.55f)) x = 29.15f else x = 30.55f
-                }
-                if (x in 31.15f..32.35f && z in -1.25f..1.25f) {
-                    if (abs(camX - 31.15f) < abs(camX - 32.35f)) x = 31.15f else x = 32.35f
-                }
-            }
             camX > 6.0f -> {
                 if (x < 6.35f) {
                     if (audioOpen && abs(z) < 0.92f) z = z.coerceIn(-0.92f, 0.92f) else x = 6.35f
@@ -914,16 +965,22 @@ class GalleryRenderer(
                 }
                 if (z > 5.55f) {
                     if (x in 3.55f..5.25f) {
-                        placePlayerInRoom(RoomType.APPS)
-                        updateCurrentRoomIfChanged(force = false)
-                        return
+                        if (appOpen) {
+                            placePlayerInRoom(RoomType.APPS)
+                            updateCurrentRoomIfChanged(force = false)
+                            return
+                        } else z = 5.55f
+                    } else if (x in -5.25f..-3.55f) {
+                        if (drawOpen) {
+                            placePlayerInRoom(RoomType.DRAWING)
+                            updateCurrentRoomIfChanged(force = false)
+                            return
+                        } else z = 5.55f
+                    } else if (docsOpen && abs(x) < 0.92f) {
+                        x = x.coerceIn(-0.92f, 0.92f)
+                    } else {
+                        z = 5.55f
                     }
-                    if (x in -5.25f..-3.55f) {
-                        placePlayerInRoom(RoomType.DRAWING)
-                        updateCurrentRoomIfChanged(force = false)
-                        return
-                    }
-                    if (docsOpen && abs(x) < 0.92f) x = x.coerceIn(-0.92f, 0.92f) else z = 5.55f
                 }
                 if (x < -5.55f) {
                     if (photosOpen && abs(z) < 0.92f) z = z.coerceIn(-0.92f, 0.92f) else x = -5.55f
@@ -1070,18 +1127,20 @@ class GalleryRenderer(
             drawCustomRoomDoor(othersRooms[i], s[0], s[1], s[2], s[3], s[4])
         }
 
-        // Cyber App Lounge Portal in Lobby South-East corner
+        // Cyber App Lounge Swinging Doorway in Lobby South-East corner
         drawBox(3.45f, 1.75f, 5.93f, 0.16f, 3.5f, 0.22f, 0.0f, 0.90f, 1.0f, 0.55f, 0.9f)
         drawBox(5.35f, 1.75f, 5.93f, 0.16f, 3.5f, 0.22f, 0.0f, 0.90f, 1.0f, 0.55f, 0.9f)
         drawBox(4.40f, 3.48f, 5.93f, 2.06f, 0.16f, 0.24f, 0.0f, 0.90f, 1.0f, 0.55f, 0.9f)
-        drawPlane(4.40f, 1.72f, 5.95f, 0f, 180f, 1.76f, 3.42f, 0.04f, 0.18f, 0.26f, 0, 0.45f, 0.6f)
+        drawPlane(4.40f, 1.72f, 5.98f, 0f, 180f, 1.78f, 3.40f, 0.03f, 0.22f, 0.34f, 0, 0.65f, 0.6f)
+        drawSwingPortalDoor(3.52f, 5.93f, 1.76f, 3.36f, -appDoorAngle, axisX = true, 0.0f, 0.90f, 1.0f)
         drawPlane(4.40f, 4.02f, 5.91f, 0f, 180f, 1.85f, 0.78f, 1f, 1f, 1f, signAppsTexId, 0f, 0f, unlit = true)
 
-        // Drawing Studio Portal in Lobby South-West corner
+        // Drawing Studio Swinging Doorway in Lobby South-West corner
         drawBox(-5.35f, 1.75f, 5.93f, 0.16f, 3.5f, 0.22f, 1.0f, 0.62f, 0.42f, 0.55f, 0.9f)
         drawBox(-3.45f, 1.75f, 5.93f, 0.16f, 3.5f, 0.22f, 1.0f, 0.62f, 0.42f, 0.55f, 0.9f)
         drawBox(-4.40f, 3.48f, 5.93f, 2.06f, 0.16f, 0.24f, 1.0f, 0.62f, 0.42f, 0.55f, 0.9f)
-        drawPlane(-4.40f, 1.72f, 5.95f, 0f, 180f, 1.76f, 3.42f, 0.24f, 0.14f, 0.09f, 0, 0.45f, 0.6f)
+        drawPlane(-4.40f, 1.72f, 5.98f, 0f, 180f, 1.78f, 3.40f, 0.26f, 0.15f, 0.09f, 0, 0.65f, 0.6f)
+        drawSwingPortalDoor(-5.28f, 5.93f, 1.76f, 3.36f, -drawDoorAngle, axisX = true, 1.0f, 0.62f, 0.42f)
         drawPlane(-4.40f, 4.02f, 5.91f, 0f, 180f, 1.85f, 0.78f, 1f, 1f, 1f, signDrawTexId, 0f, 0f, unlit = true)
     }
 
@@ -1850,11 +1909,15 @@ class GalleryRenderer(
                     "Enter: ${nearestCustom.folder.name}",
                     nearestCustom.folder.id
                 )
-                currentRoom == RoomType.LOBBY && distAppPortal < 2.35f -> TargetInfo(TargetType.PORTAL_APPS, -1, "Enter App Lounge")
-                currentRoom == RoomType.LOBBY && distDrawPortal < 2.35f -> TargetInfo(TargetType.PORTAL_DRAWING, -1, "Enter Drawing Room")
-                currentRoom == RoomType.APPS && distAppExit < 2.35f -> TargetInfo(TargetType.PORTAL_LOBBY, -1, "Return to Lobby")
-                currentRoom == RoomType.DRAWING && distDrawExit < 2.35f -> TargetInfo(TargetType.PORTAL_LOBBY, -1, "Return to Lobby")
+                currentRoom == RoomType.LOBBY && distAppPortal < 2.35f -> TargetInfo(TargetType.GATE_APPS, -1, if (appDoorWantedOpen) "Close App Gate" else "Open App Gate")
+                currentRoom == RoomType.LOBBY && distDrawPortal < 2.35f -> TargetInfo(TargetType.GATE_DRAWING, -1, if (drawDoorWantedOpen) "Close Drawing Gate" else "Open Drawing Gate")
+                currentRoom == RoomType.APPS && distAppExit < 2.35f -> TargetInfo(TargetType.GATE_APPS, -1, if (appDoorWantedOpen) "Close Gate (Walk Out)" else "Open Exit Gate")
+                currentRoom == RoomType.DRAWING && distDrawExit < 2.35f -> TargetInfo(TargetType.GATE_DRAWING, -1, if (drawDoorWantedOpen) "Close Gate (Walk Out)" else "Open Exit Gate")
                 currentRoom == RoomType.APPS && distAppSofa < 2.35f -> TargetInfo(TargetType.APP_SOFA_SIT, -1, "Sit on Sofa")
+                currentRoom == RoomType.DRAWING && findNearestClassChair() >= 0 -> {
+                    val ci = findNearestClassChair()
+                    TargetInfo(TargetType.CLASS_CHAIR_SIT, ci, "Sit: Chair #${ci + 1}")
+                }
                 distCinemaGate < 2.45f -> TargetInfo(TargetType.GATE_CINEMA, -1, if (cinemaDoorWantedOpen) "Close Gate" else "Open Gate")
                 distPhotosGate < 2.45f -> TargetInfo(TargetType.GATE_PHOTOS, -1, if (photosDoorWantedOpen) "Close Gate" else "Open Gate")
                 distAudioGate < 2.45f -> TargetInfo(TargetType.GATE_AUDIO, -1, if (audioDoorWantedOpen) "Close Gate" else "Open Gate")
@@ -1959,7 +2022,7 @@ class GalleryRenderer(
                         val hz = camZ + dirZ * t
                         val hy = eyeY + dirY * t
                         if (abs(hz) < 3.1f && hy in 0.6f..4.3f) {
-                            return TargetInfo(TargetType.APP_SCREEN, -1, "Cursor Control: $appScreenTitle")
+                            return TargetInfo(TargetType.APP_SCREEN, -1, "Watch TV: $appScreenTitle")
                         }
                     }
                 }
@@ -2346,11 +2409,12 @@ class GalleryRenderer(
         drawPlane(30.0f, 2.3f, 5.5f, 0f, 180f, 12f, 4.6f, wR * 0.92f, wG * 0.92f, wB * 0.96f, 0, 0f, 0.08f)
         drawPlane(24.0f, 2.3f, 0f, 0f, 90f, 11f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
 
-        // West Exit Portal back to Central Lobby
-        drawBox(24.06f, 1.75f, -1.1f, 0.16f, 3.5f, 0.16f, 0.85f, 0.67f, 0.36f, 0.55f, 0.9f)
-        drawBox(24.06f, 1.75f, 1.1f, 0.16f, 3.5f, 0.16f, 0.85f, 0.67f, 0.36f, 0.55f, 0.9f)
-        drawBox(24.06f, 3.48f, 0f, 0.18f, 0.16f, 2.36f, 0.85f, 0.67f, 0.36f, 0.55f, 0.9f)
-        drawPlane(24.04f, 1.72f, 0f, 0f, 90f, 2.04f, 3.42f, 0.16f, 0.13f, 0.08f, 0, 0.45f, 0.6f)
+        // West Swinging Exit Door back to Central Lobby
+        drawBox(24.06f, 1.75f, -1.1f, 0.16f, 3.5f, 0.16f, 0.0f, 0.90f, 1.0f, 0.55f, 0.9f)
+        drawBox(24.06f, 1.75f, 1.1f, 0.16f, 3.5f, 0.16f, 0.0f, 0.90f, 1.0f, 0.55f, 0.9f)
+        drawBox(24.06f, 3.48f, 0f, 0.18f, 0.16f, 2.36f, 0.0f, 0.90f, 1.0f, 0.55f, 0.9f)
+        drawPlane(24.02f, 1.72f, 0f, 0f, 90f, 2.04f, 3.40f, 0.05f, 0.22f, 0.30f, 0, 0.65f, 0.6f)
+        drawSwingPortalDoor(24.08f, -1.02f, 2.04f, 3.36f, appDoorAngle, axisX = false, 0.0f, 0.90f, 1.0f)
 
         // Cyber Neon Ceiling & Floor Strips
         drawBox(30.0f, 4.12f, -5.42f, 10.8f, 0.07f, 0.06f, rgbR, rgbG, rgbB, 0.85f, 0f)
@@ -2570,41 +2634,156 @@ class GalleryRenderer(
         }
     }
 
+    private fun findNearestClassChair(): Int {
+        var bestIdx = -1
+        var bestDist = 1.48f
+        for (i in classChairPos.indices) {
+            val d = hypot(camX - classChairPos[i][0], camZ - classChairPos[i][1])
+            if (d < bestDist) {
+                bestDist = d
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+
+    private fun drawSwingPortalDoor(
+        hingeX: Float, hingeZ: Float, width: Float, height: Float,
+        angleDeg: Float, axisX: Boolean, ar: Float, ag: Float, ab: Float
+    ) {
+        // Door Leaf
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.translateM(modelMatrix, 0, hingeX, height * 0.5f, hingeZ)
+        Matrix.rotateM(modelMatrix, 0, angleDeg, 0f, 1f, 0f)
+        if (axisX) {
+            Matrix.translateM(modelMatrix, 0, width * 0.5f, 0f, 0f)
+            Matrix.scaleM(modelMatrix, 0, width, height, 0.12f)
+        } else {
+            Matrix.translateM(modelMatrix, 0, 0f, 0f, width * 0.5f)
+            Matrix.scaleM(modelMatrix, 0, 0.12f, height, width)
+        }
+        Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
+        GLES20.glUniformMatrix4fv(litShader.uModel, 1, false, modelMatrix, 0)
+        GLES20.glUniformMatrix4fv(litShader.uMvp, 1, false, mvpMatrix, 0)
+        GLES20.glUniform4f(litShader.uBaseColor, 0.13f, 0.14f, 0.19f, 1f)
+        GLES20.glUniform1f(litShader.uEmissive, 0.08f)
+        GLES20.glUniform1f(litShader.uSpecular, 0.7f)
+        GLES20.glUniform1f(litShader.uUnlit, 0f)
+        GLES20.glUniform1f(litShader.uUseTexture, 0f)
+        unitBox.drawLit(litShader)
+
+        // Glowing Handle Strip
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.translateM(modelMatrix, 0, hingeX, 1.50f, hingeZ)
+        Matrix.rotateM(modelMatrix, 0, angleDeg, 0f, 1f, 0f)
+        if (axisX) {
+            Matrix.translateM(modelMatrix, 0, width * 0.85f, 0f, 0f)
+            Matrix.scaleM(modelMatrix, 0, 0.07f, 0.62f, 0.20f)
+        } else {
+            Matrix.translateM(modelMatrix, 0, 0f, 0f, width * 0.85f)
+            Matrix.scaleM(modelMatrix, 0, 0.20f, 0.62f, 0.07f)
+        }
+        Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
+        GLES20.glUniformMatrix4fv(litShader.uModel, 1, false, modelMatrix, 0)
+        GLES20.glUniformMatrix4fv(litShader.uMvp, 1, false, mvpMatrix, 0)
+        GLES20.glUniform4f(litShader.uBaseColor, ar, ag, ab, 1f)
+        GLES20.glUniform1f(litShader.uEmissive, 0.75f)
+        GLES20.glUniform1f(litShader.uSpecular, 0.9f)
+        GLES20.glUniform1f(litShader.uUnlit, 0f)
+        GLES20.glUniform1f(litShader.uUseTexture, 0f)
+        unitBox.drawLit(litShader)
+    }
+
+    private fun loadDrawableTexture(resId: Int, maxDim: Int): Int {
+        return try {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeResource(context.resources, resId, opts)
+            var sample = 1
+            while (max(opts.outWidth / sample, opts.outHeight / sample) > maxDim) sample *= 2
+            val decOpts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val bmp = BitmapFactory.decodeResource(context.resources, resId, decOpts) ?: return 0
+            val texId = uploadBitmapTexture(bmp, repeat = false)
+            bmp.recycle()
+            texId
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
     private fun renderDrawingRoom() {
-        val wR = lerp(0.14f, 0.94f, currentDay)
-        val wG = lerp(0.14f, 0.92f, currentDay)
-        val wB = lerp(0.17f, 0.88f, currentDay)
-        val fR = lerp(0.22f, 0.86f, currentDay)
-        val fG = lerp(0.22f, 0.83f, currentDay)
-        val fB = lerp(0.25f, 0.78f, currentDay)
+        val wR = lerp(0.13f, 0.93f, currentDay)
+        val wG = lerp(0.13f, 0.91f, currentDay)
+        val wB = lerp(0.16f, 0.86f, currentDay)
+        val fR = lerp(0.24f, 0.84f, currentDay)
+        val fG = lerp(0.21f, 0.79f, currentDay)
+        val fB = lerp(0.18f, 0.71f, currentDay)
 
         val cx = 30.0f; val cz = 17.0f
-        // Bright creative studio: X in [24, 36] (12m), Z in [12, 22] (10m)
-        drawPlane(cx, 0f, cz, -90f, 0f, 12f, 10f, fR, fG, fB, floorTexId, 0f, 0.75f)
-        drawPlane(cx, 4.6f, cz, 90f, 0f, 12f, 10f, wR * 0.82f, wG * 0.82f, wB * 0.85f, 0, 0f, 0f)
+        // Warm Classroom & Art Studio Shell: X in [24, 36] (12m), Z in [12, 22] (10m)
+        drawPlane(cx, 0f, cz, -90f, 0f, 12f, 10f, fR, fG, fB, floorTexId, 0f, 0.65f)
+        drawPlane(cx, 4.6f, cz, 90f, 0f, 12f, 10f, wR * 0.84f, wG * 0.84f, wB * 0.86f, 0, 0f, 0f)
         drawPlane(36.0f, 2.3f, cz, 0f, -90f, 10f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
         drawPlane(cx, 2.3f, 12.0f, 0f, 0f, 12f, 4.6f, wR * 0.94f, wG * 0.94f, wB * 0.96f, 0, 0f, 0.08f)
         drawPlane(cx, 2.3f, 22.0f, 0f, 180f, 12f, 4.6f, wR * 0.94f, wG * 0.94f, wB * 0.96f, 0, 0f, 0.08f)
         drawPlane(24.0f, 2.3f, cz, 0f, 90f, 10f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
 
-        // Bright studio ceiling skylight
-        drawPlane(cx, 4.56f, cz, 90f, 0f, 5.2f, 4.2f, 1.0f, 0.98f, 0.92f, 0, 0.90f, 0f)
+        // Wainscoting wood trim rails along classroom walls
+        drawBox(cx, 0.92f, 12.04f, 11.8f, 0.07f, 0.06f, 0.42f, 0.28f, 0.16f, 0.05f, 0.4f)
+        drawBox(cx, 0.92f, 21.96f, 11.8f, 0.07f, 0.06f, 0.42f, 0.28f, 0.16f, 0.05f, 0.4f)
 
-        // West Exit Portal back to Central Lobby
+        // Ceiling skylight + 4 warm hanging pendant studio lamps
+        drawPlane(cx, 4.56f, cz, 90f, 0f, 5.4f, 4.2f, 1.0f, 0.97f, 0.90f, 0, 0.88f, 0f)
+        for (lx in listOf(28.2f, 32.0f)) {
+            for (lz in listOf(14.8f, 19.2f)) {
+                drawCylY(lx, 4.22f, lz, 0.04f, 0.72f, 0.18f, 0.18f, 0.22f, 0.05f, 0.8f)
+                drawCylY(lx, 3.84f, lz, 0.36f, 0.14f, 0.78f, 0.60f, 0.32f, 0.14f, 0.9f)
+                drawSphere(lx, 3.74f, lz, 0.18f, 1.0f, 0.94f, 0.78f, 0, 1.25f, 0.5f, 0f)
+            }
+        }
+
+        // West Swinging Exit Door back to Central Lobby
         drawBox(24.06f, 1.75f, cz - 1.1f, 0.16f, 3.5f, 0.16f, 1.0f, 0.62f, 0.42f, 0.55f, 0.9f)
         drawBox(24.06f, 1.75f, cz + 1.1f, 0.16f, 3.5f, 0.16f, 1.0f, 0.62f, 0.42f, 0.55f, 0.9f)
         drawBox(24.06f, 3.48f, cz, 0.18f, 0.16f, 2.36f, 1.0f, 0.62f, 0.42f, 0.55f, 0.9f)
-        drawPlane(24.04f, 1.72f, cz, 0f, 90f, 2.04f, 3.42f, 0.22f, 0.14f, 0.09f, 0, 0.45f, 0.6f)
+        drawPlane(24.02f, 1.72f, cz, 0f, 90f, 2.04f, 3.40f, 0.26f, 0.15f, 0.09f, 0, 0.65f, 0.6f)
+        drawSwingPortalDoor(24.08f, cz - 1.02f, 2.04f, 3.36f, drawDoorAngle, axisX = false, 1.0f, 0.62f, 0.42f)
 
-        // Marker Tray Shelf under Whiteboard
+        // 1. LUXURY GOLD-FRAMED "SaMu Gallery" PICTURE ON SOUTH SIDE WALL!
+        val picX = 30.3f; val picY = 2.35f; val picZ = 21.92f
+        val picSize = 2.25f
+        drawBox(picX, picY, picZ - 0.04f, picSize + 0.28f, picSize + 0.28f, 0.08f, 0.82f, 0.65f, 0.34f, 0.16f, 0.92f)
+        drawBox(picX, picY, picZ - 0.06f, picSize + 0.10f, picSize + 0.10f, 0.06f, 0.96f, 0.94f, 0.89f, 0.05f, 0.1f)
+        drawBox(picX, picY + picSize * 0.5f + 0.42f, picZ - 0.26f, 0.65f, 0.07f, 0.10f, 0.15f, 0.15f, 0.18f, 0.08f, 0.7f)
+        drawBox(picX, picY + picSize * 0.5f + 0.37f, picZ - 0.29f, 0.24f, 0.04f, 0.06f, 1.0f, 0.90f, 0.68f, 1.0f, 0f)
+        if (samuArtTexId != 0) {
+            drawPlane(picX, picY, picZ - 0.10f, 0f, 180f, picSize, picSize, 1f, 1f, 1f, samuArtTexId, 0f, 0f, unlit = true)
+        }
+
+        // 2. TALL ART SUPPLY BOOKSHELF ON NORTH WALL (paint jars, canvases & books!)
+        drawClassroomBookshelf(30.4f, 12.38f)
+
+        // 3. TEACHER'S PODIUM & CORNER POTTED PLANTS
+        drawTeacherPodium(34.05f, 13.45f)
+        drawPottedPlant(35.05f, 21.15f)
+        drawPottedPlant(25.15f, 12.85f)
+
+        // 4. 6 SITTABLE CLASSROOM CHAIRS & STUDENT DESKS (2 Rows x 3 Columns facing Whiteboard!)
+        for (i in classChairPos.indices) {
+            val chX = classChairPos[i][0]
+            val chZ = classChairPos[i][1]
+            drawClassroomStation(chX, chZ, i)
+        }
+
+        // 5. MARKER TRAY SHELF & GIANT COLLABORATIVE 3D WHITEBOARD
         drawBox(35.62f, 0.68f, cz, 0.34f, 0.10f, 6.6f, 0.22f, 0.23f, 0.28f, 0.06f, 0.8f)
-        // Colorful markers resting on tray
         drawBox(35.56f, 0.77f, cz - 1.2f, 0.10f, 0.06f, 0.36f, 0.92f, 0.22f, 0.28f, 0.35f, 0.6f)
         drawBox(35.56f, 0.77f, cz - 0.4f, 0.10f, 0.06f, 0.36f, 0.16f, 0.45f, 0.95f, 0.35f, 0.6f)
         drawBox(35.56f, 0.77f, cz + 0.4f, 0.10f, 0.06f, 0.36f, 0.16f, 0.78f, 0.45f, 0.35f, 0.6f)
         drawBox(35.56f, 0.77f, cz + 1.2f, 0.14f, 0.08f, 0.42f, 0.95f, 0.65f, 0.25f, 0.20f, 0.4f)
 
-        // Giant Collaborative 3D Whiteboard (6.4m x 3.6m) showing live drawings!
         val bw = 6.4f; val bh = 3.6f; val by = 2.58f; val bx = 35.80f
         drawBox(bx + 0.06f, by, cz, 0.12f, bh + 0.24f, bw + 0.24f, 0.85f, 0.67f, 0.36f, 0.14f, 0.9f)
         if (drawBoardTexId != 0) {
@@ -2612,6 +2791,87 @@ class GalleryRenderer(
         } else {
             drawPlane(bx - 0.01f, by, cz, 0f, -90f, bw, bh, 0.98f, 0.97f, 0.94f, 0, 0f, 0f, unlit = true)
         }
+    }
+
+    private fun drawClassroomStation(chairX: Float, chairZ: Float, idx: Int) {
+        val deskX = chairX + 0.68f
+        val woodR = 0.56f; val woodG = 0.39f; val woodB = 0.24f
+        val metalR = 0.22f; val metalG = 0.24f; val metalB = 0.29f
+        val seatR = 0.16f; val seatG = 0.22f; val seatB = 0.32f
+
+        // --- STUDENT DESK ---
+        drawBox(deskX, 0.76f, chairZ, 0.64f, 0.055f, 1.12f, woodR, woodG, woodB, 0.05f, 0.5f)
+        drawBox(deskX, 0.64f, chairZ, 0.54f, 0.04f, 1.00f, metalR, metalG, metalB, 0.04f, 0.6f)
+        for (lx in listOf(deskX - 0.26f, deskX + 0.26f)) {
+            for (lz in listOf(chairZ - 0.48f, chairZ + 0.48f)) {
+                drawCylY(lx, 0.38f, lz, 0.045f, 0.76f, metalR, metalG, metalB, 0.04f, 0.85f)
+            }
+        }
+        // Colorful Sketchbook & Pencil on Desk
+        val nbR = if (idx % 3 == 0) 0.90f else if (idx % 3 == 1) 0.24f else 0.30f
+        val nbG = if (idx % 3 == 0) 0.36f else if (idx % 3 == 1) 0.72f else 0.80f
+        val nbB = if (idx % 3 == 0) 0.34f else if (idx % 3 == 1) 0.95f else 0.52f
+        drawBox(deskX - 0.02f, 0.80f, chairZ - 0.14f, 0.28f, 0.025f, 0.36f, nbR, nbG, nbB, 0.08f, 0.3f)
+        drawBox(deskX + 0.05f, 0.80f, chairZ + 0.26f, 0.03f, 0.02f, 0.24f, 0.96f, 0.78f, 0.22f, 0.12f, 0.5f)
+
+        // --- CLASSROOM CHAIR (facing +X toward Whiteboard) ---
+        drawBox(chairX, 0.46f, chairZ, 0.48f, 0.065f, 0.50f, seatR, seatG, seatB, 0.06f, 0.35f)
+        // 4 angled steel legs
+        for (lx in listOf(chairX - 0.20f, chairX + 0.20f)) {
+            for (lz in listOf(chairZ - 0.21f, chairZ + 0.21f)) {
+                drawCylY(lx, 0.23f, lz, 0.036f, 0.46f, metalR, metalG, metalB, 0.04f, 0.85f)
+            }
+        }
+        // Backrest uprights + ergonomic padded backrest
+        drawCylY(chairX - 0.22f, 0.68f, chairZ - 0.19f, 0.032f, 0.46f, metalR, metalG, metalB, 0.04f, 0.85f)
+        drawCylY(chairX - 0.22f, 0.68f, chairZ + 0.19f, 0.032f, 0.46f, metalR, metalG, metalB, 0.04f, 0.85f)
+        drawBox(chairX - 0.22f, 0.82f, chairZ, 0.065f, 0.28f, 0.48f, seatR * 1.1f, seatG * 1.1f, seatB * 1.1f, 0.06f, 0.35f)
+    }
+
+    private fun drawClassroomBookshelf(bx: Float, bz: Float) {
+        val wR = 0.34f; val wG = 0.22f; val wB = 0.13f
+        drawBox(bx, 1.35f, bz, 2.40f, 2.70f, 0.46f, wR * 0.85f, wG * 0.85f, wB * 0.85f, 0.04f, 0.35f)
+        for (sy in listOf(0.55f, 1.15f, 1.75f, 2.35f)) {
+            drawBox(bx, sy, bz + 0.04f, 2.30f, 0.05f, 0.42f, wR, wG, wB, 0.05f, 0.45f)
+        }
+        // Colorful art books & paint jars sitting on shelves
+        val colors = arrayOf(
+            floatArrayOf(0.92f, 0.28f, 0.30f),
+            floatArrayOf(0.20f, 0.66f, 0.94f),
+            floatArrayOf(0.96f, 0.74f, 0.22f),
+            floatArrayOf(0.28f, 0.82f, 0.56f),
+            floatArrayOf(0.76f, 0.38f, 0.95f)
+        )
+        for (row in 0 until 3) {
+            val baseY = 0.76f + row * 0.60f
+            for (k in 0 until 5) {
+                val c = colors[(row * 2 + k) % colors.size]
+                val ix = bx - 0.86f + k * 0.42f
+                if ((row + k) % 2 == 0) {
+                    drawBox(ix, baseY, bz + 0.12f, 0.18f, 0.34f, 0.22f, c[0], c[1], c[2], 0.10f, 0.4f)
+                } else {
+                    drawCylY(ix, baseY - 0.03f, bz + 0.12f, 0.15f, 0.26f, c[0], c[1], c[2], 0.12f, 0.7f)
+                }
+            }
+        }
+    }
+
+    private fun drawTeacherPodium(px: Float, pz: Float) {
+        val wR = 0.38f; val wG = 0.25f; val wB = 0.15f
+        drawBox(px, 0.56f, pz, 0.64f, 1.12f, 0.88f, wR, wG, wB, 0.05f, 0.45f)
+        drawBox(px, 1.14f, pz, 0.72f, 0.06f, 0.96f, 0.82f, 0.65f, 0.34f, 0.16f, 0.85f)
+        // Open white notebook & coffee mug on teacher podium
+        drawBox(px, 1.19f, pz - 0.12f, 0.34f, 0.03f, 0.42f, 0.95f, 0.94f, 0.90f, 0.08f, 0.2f)
+        drawCylY(px, 1.24f, pz + 0.28f, 0.11f, 0.14f, 0.20f, 0.75f, 0.95f, 0.14f, 0.8f)
+    }
+
+    private fun drawPottedPlant(px: Float, pz: Float) {
+        drawCylY(px, 0.26f, pz, 0.44f, 0.52f, 0.66f, 0.34f, 0.20f, 0.05f, 0.35f)
+        drawCylY(px, 0.54f, pz, 0.48f, 0.07f, 0.72f, 0.38f, 0.23f, 0.05f, 0.4f)
+        drawCylY(px, 0.82f, pz, 0.08f, 0.55f, 0.30f, 0.20f, 0.12f, 0.04f, 0.2f)
+        drawSphere(px, 1.16f, pz, 0.64f, 0.16f, 0.52f, 0.24f, 0, 0.08f, 0.25f, 0f)
+        drawSphere(px - 0.18f, 1.38f, pz + 0.14f, 0.44f, 0.20f, 0.62f, 0.28f, 0, 0.08f, 0.25f, 0f)
+        drawSphere(px + 0.16f, 1.34f, pz - 0.14f, 0.42f, 0.14f, 0.48f, 0.22f, 0, 0.08f, 0.25f, 0f)
     }
 
     fun release() {

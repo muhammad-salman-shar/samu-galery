@@ -151,6 +151,7 @@ class MainActivity : AppCompatActivity() {
     private var remoteHostAudios: List<MediaItem> = emptyList()
     private var lastRemoteVideoUrl: String = ""
     private var lastRemoteAudioUrl: String = ""
+    private var lastAppPreviewMs = 0L
     private var lastHostVideoPushMs = 0L
     private var lastHostAudioPushMs = 0L
 
@@ -256,20 +257,23 @@ class MainActivity : AppCompatActivity() {
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
 
-        // 2. Direct 3D Wall App Lounge Layer (placed below HUD so Top Bar & Window always stay clickable!)
+        // 2. Steady 3D App Lounge TV Layer + YouTube Fullscreen Support (zero floating!)
         appLoungeOverlay = AppLoungeOverlay(
             context = this,
             onAppChanged = { app ->
                 roomSubText.text = "App Lounge · ${app.name}"
                 renderer.setAppScreenMeta(app.name, appLoungeOverlay.isPortraitScreen)
+                scheduleAppWallPreview(450L)
             },
-            onCursorModeChanged = { enabled ->
-                crosshairRing.visibility = if (!enabled && isHudVisible) View.VISIBLE else View.GONE
+            onScreenDockStateChanged = { docked, cursor ->
+                if (docked) {
+                    glView.queueEvent { renderer.snapCameraToAppScreen() }
+                } else {
+                    scheduleAppWallPreview(150L)
+                }
+                crosshairRing.visibility = if (!docked && !cursor && isHudVisible) View.VISIBLE else View.GONE
             }
         )
-        renderer.onAppScreenProjected = { vis, cx, cy, wPx, hPx, rotY ->
-            appLoungeOverlay.update3DScreenProjection(vis, cx, cy, wPx, hPx, rotY)
-        }
         root.addView(
             appLoungeOverlay,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -456,6 +460,8 @@ class MainActivity : AppCompatActivity() {
         view.setOnTouchListener { v, event ->
             if (coopOverlay.visibility == View.VISIBLE ||
                 drawingRoomOverlay.visibility == View.VISIBLE ||
+                appLoungeOverlay.isHtmlFullscreenActive() ||
+                (appLoungeOverlay.isDockedWatching && !appLoungeOverlay.isCursorModeActive) ||
                 isFullscreenVideo ||
                 lightboxOverlay.visibility == View.VISIBLE ||
                 customRoomOverlay.visibility == View.VISIBLE
@@ -1302,8 +1308,7 @@ class MainActivity : AppCompatActivity() {
                             if (app.url.isEmpty()) {
                                 appLoungeOverlay.promptCustomUrl()
                             } else {
-                                appLoungeOverlay.launchApp(app)
-                                appLoungeOverlay.setCursorMode(true)
+                                appLoungeOverlay.launchApp(app, autoDock = true)
                             }
                         }
                     }
@@ -1342,11 +1347,12 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(4), 0, 0)
         }
-        val useBtn = makeChipButton("Toggle Cursor", 0xFF00E5FF.toInt(), Color.parseColor("#08141E")).apply {
+        val useBtn = makeChipButton("Watch / Cursor", 0xFF00E5FF.toInt(), Color.parseColor("#08141E")).apply {
             typeface = Typeface.DEFAULT_BOLD
             setOnClickListener {
                 closeMediaWindow()
-                appLoungeOverlay.setCursorMode(!appLoungeOverlay.isCursorModeActive)
+                appLoungeOverlay.setDockedWatching(true)
+                appLoungeOverlay.setCursorMode(true)
             }
         }
         val ratioToggle = makeChipButton("16:9 / 9:16", 0xAA262238.toInt(), Color.parseColor("#F0C987")).apply {
@@ -1546,13 +1552,16 @@ class MainActivity : AppCompatActivity() {
                 if (folder != null) enterCustomFolder(folder)
             }
             TargetType.EXIT_CUSTOM -> exitCustomFolder()
+            TargetType.GATE_APPS -> glView.queueEvent { renderer.toggleAppGate() }
+            TargetType.GATE_DRAWING -> glView.queueEvent { renderer.toggleDrawGate() }
             TargetType.SOFA_SIT -> glView.queueEvent { renderer.sitOnSofa() }
             TargetType.APP_SOFA_SIT -> glView.queueEvent { renderer.sitOnAppLoungeSofa() }
+            TargetType.CLASS_CHAIR_SIT -> glView.queueEvent { renderer.sitOnClassChair(currentTarget.index) }
             TargetType.SOFA_STAND -> glView.queueEvent { renderer.standUpFromSofa() }
             TargetType.PORTAL_APPS -> teleportToMainRoom(RoomType.APPS)
             TargetType.PORTAL_DRAWING -> teleportToMainRoom(RoomType.DRAWING)
             TargetType.PORTAL_LOBBY -> teleportToMainRoom(RoomType.LOBBY)
-            TargetType.APP_SCREEN -> appLoungeOverlay.setCursorMode(!appLoungeOverlay.isCursorModeActive)
+            TargetType.APP_SCREEN -> appLoungeOverlay.setDockedWatching(true)
             TargetType.WHITEBOARD -> drawingRoomOverlay.open()
             TargetType.CINEMA_SCREEN -> {
                 if (isCoopGuestLocked()) Toast.makeText(this, "Cinema TV is controlled by Host", Toast.LENGTH_SHORT).show()
@@ -1581,6 +1590,9 @@ class MainActivity : AppCompatActivity() {
             target.type == TargetType.GATE_DOCUMENTS ||
             target.type == TargetType.CUSTOM_DOOR ||
             target.type == TargetType.EXIT_CUSTOM ||
+            target.type == TargetType.GATE_APPS ||
+            target.type == TargetType.GATE_DRAWING ||
+            target.type == TargetType.CLASS_CHAIR_SIT ||
             target.type == TargetType.SOFA_SIT ||
             target.type == TargetType.APP_SOFA_SIT ||
             target.type == TargetType.SOFA_STAND ||
@@ -1636,6 +1648,7 @@ class MainActivity : AppCompatActivity() {
             roomSubText.text = "App Lounge · ${appLoungeOverlay.activeApp.name}"
             renderer.setAppScreenMeta(appLoungeOverlay.activeApp.name, appLoungeOverlay.isPortraitScreen)
             appLoungeOverlay.onEnterLoungeRoom()
+            scheduleAppWallPreview(500L)
         } else {
             appLoungeOverlay.onLeaveLoungeRoom()
         }
@@ -1920,6 +1933,26 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        if (renderer.currentRoom == RoomType.APPS && !appLoungeOverlay.isDockedWatching) {
+            if (now - lastAppPreviewMs > 1200L) {
+                lastAppPreviewMs = now
+                val bmp = appLoungeOverlay.captureWallPreviewBitmap()
+                val name = appLoungeOverlay.activeApp.name
+                val port = appLoungeOverlay.isPortraitScreen
+                glView.queueEvent { renderer.updateAppScreenPreview(bmp, name, port) }
+            }
+        }
+    }
+
+    private fun scheduleAppWallPreview(delayMs: Long) {
+        uiHandler.postDelayed({
+            if (renderer.currentRoom == RoomType.APPS && !appLoungeOverlay.isDockedWatching) {
+                val bmp = appLoungeOverlay.captureWallPreviewBitmap()
+                val name = appLoungeOverlay.activeApp.name
+                val port = appLoungeOverlay.isPortraitScreen
+                glView.queueEvent { renderer.updateAppScreenPreview(bmp, name, port) }
+            }
+        }, delayMs)
     }
 
     private fun initCoopMultiplayer(root: FrameLayout) {
