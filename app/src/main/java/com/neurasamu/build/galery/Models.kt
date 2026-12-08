@@ -22,6 +22,7 @@ enum class RoomType(val title: String, val subtitle: String) {
     VIDEOS("Cinema Room", "Private theater with live playback"),
     AUDIO("Music Hub", "3D DJ Stage & spatial sound lounge"),
     DOCUMENTS("Documents Library", "3D reading hall & file archive"),
+    APPS("App Lounge", "3D Cyber screen for YouTube, TikTok & Web Apps"),
     CUSTOM("Custom Room", "Your personal curated 3D wing")
 }
 
@@ -64,4 +65,12 @@ data class CustomRoomFolder(
     val name: String,
     val category: RoomCategory = RoomCategory.PHOTOS,
     val items: MutableList<MediaItem> = mutableListOf()
+)
+
+data class WebAppEntry(
+    val name: String,
+    val badge: String,
+    val url: String,
+    val accentColor: Int,
+    val preferPortrait: Boolean = false
 )

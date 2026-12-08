@@ -70,6 +70,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabVideos: TextView
     private lateinit var tabAudio: TextView
     private lateinit var tabDocs: TextView
+    private lateinit var tabApps: TextView
 
     private lateinit var crosshairRing: View
     private lateinit var actionPill: TextView
@@ -106,9 +107,11 @@ class MainActivity : AppCompatActivity() {
     private var mediaWindowRenderedCount = 0
     private val thumbCache = object : LruCache<Long, Bitmap>(96) {}
 
-    // Full-Screen Overlays
+    // Full-Screen Overlays & 3D App Lounge
     private lateinit var fullscreenVideoOverlay: FullscreenVideoOverlay
     private lateinit var customRoomOverlay: CustomRoomManagerOverlay
+    private lateinit var appLoungeOverlay: AppLoungeOverlay
+    private var lastAppPreviewMs = 0L
     private var isFullscreenVideo = false
     private var currentVideoW = 1920
     private var currentVideoH = 1080
@@ -285,6 +288,22 @@ class MainActivity : AppCompatActivity() {
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
 
+        // 6. 3D App Lounge Interactive Overlay (YouTube, TikTok & Web Apps)
+        appLoungeOverlay = AppLoungeOverlay(
+            context = this,
+            onAppChanged = { app ->
+                roomSubText.text = "App Lounge · ${app.name}"
+                scheduleAppWallPreview(350L)
+            },
+            onExitInteractive = {
+                scheduleAppWallPreview(120L)
+            }
+        )
+        root.addView(
+            appLoungeOverlay,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+
         setContentView(root)
         setupBackNavigation()
         initPlayers()
@@ -323,6 +342,7 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
+                    appLoungeOverlay.handleBack() -> {}
                     isFullscreenVideo -> fullscreenVideoOverlay.close()
                     lightboxOverlay.visibility == View.VISIBLE -> closeLightbox()
                     customRoomOverlay.visibility == View.VISIBLE -> customRoomOverlay.handleBackNavigation()
@@ -362,7 +382,7 @@ class MainActivity : AppCompatActivity() {
     private fun setupMultiTouchControls(view: View) {
         val joyMaxRadius = dp(58).toFloat()
         view.setOnTouchListener { v, event ->
-            if (isFullscreenVideo || lightboxOverlay.visibility == View.VISIBLE || customRoomOverlay.visibility == View.VISIBLE) {
+            if (appLoungeOverlay.isInteractiveOpen || isFullscreenVideo || lightboxOverlay.visibility == View.VISIBLE || customRoomOverlay.visibility == View.VISIBLE) {
                 return@setOnTouchListener false
             }
             if (mediaWindowOpen && event.actionMasked == MotionEvent.ACTION_DOWN) {
@@ -551,7 +571,10 @@ class MainActivity : AppCompatActivity() {
         tabDocs = makeChipButton("Docs", 0x9911131C.toInt(), Color.WHITE).apply {
             setOnClickListener { teleportToMainRoom(RoomType.DOCUMENTS) }
         }
-        for (tab in listOf(tabLobby, tabPhotos, tabVideos, tabAudio, tabDocs)) {
+        tabApps = makeChipButton("Apps", 0x9911131C.toInt(), Color.parseColor("#6CEEFF")).apply {
+            setOnClickListener { teleportToMainRoom(RoomType.APPS) }
+        }
+        for (tab in listOf(tabLobby, tabPhotos, tabVideos, tabAudio, tabDocs, tabApps)) {
             dock.addView(tab, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(27)).apply {
                 marginStart = dp(2); marginEnd = dp(2)
             })
@@ -896,6 +919,11 @@ class MainActivity : AppCompatActivity() {
         mediaWindowRenderedCount = 0
         mediaWindowRows.removeAllViews()
         mediaWindowScroll.scrollTo(0, 0)
+
+        if (room == RoomType.APPS) {
+            renderAppLauncherGrid()
+            return
+        }
 
         val items = when (room) {
             RoomType.VIDEOS -> renderer.getActiveVideoList()
@@ -1242,6 +1270,9 @@ class MainActivity : AppCompatActivity() {
             TargetType.EXIT_CUSTOM -> exitCustomFolder()
             TargetType.SOFA_SIT -> glView.queueEvent { renderer.sitOnSofa() }
             TargetType.SOFA_STAND -> glView.queueEvent { renderer.standUpFromSofa() }
+            TargetType.PORTAL_APPS -> teleportToMainRoom(RoomType.APPS)
+            TargetType.PORTAL_LOBBY -> teleportToMainRoom(RoomType.LOBBY)
+            TargetType.APP_SCREEN -> appLoungeOverlay.enterInteractiveMode()
             TargetType.CINEMA_SCREEN -> toggleCinemaPlayback()
             TargetType.DJ_BOOTH -> toggleMusicPlayback()
             TargetType.NONE -> {}
@@ -1264,7 +1295,10 @@ class MainActivity : AppCompatActivity() {
             target.type == TargetType.CUSTOM_DOOR ||
             target.type == TargetType.EXIT_CUSTOM ||
             target.type == TargetType.SOFA_SIT ||
-            target.type == TargetType.SOFA_STAND
+            target.type == TargetType.SOFA_STAND ||
+            target.type == TargetType.PORTAL_APPS ||
+            target.type == TargetType.PORTAL_LOBBY ||
+            target.type == TargetType.APP_SCREEN
 
         if (hasTarget && (isHudVisible || isDoorOrSeat)) {
             actionPill.text = when (target.type) {
@@ -1291,13 +1325,20 @@ class MainActivity : AppCompatActivity() {
         cinemaControls.visibility = if (isHudVisible && room == RoomType.VIDEOS) View.VISIBLE else View.GONE
         musicControls.visibility = if (isHudVisible && room == RoomType.AUDIO) View.VISIBLE else View.GONE
 
-        // Auto-pause Cinema Video when entering Photos, Music Hub, or Documents!
-        if (room == RoomType.PHOTOS || room == RoomType.AUDIO || room == RoomType.DOCUMENTS) {
+        // Auto-pause Cinema Video when entering Photos, Music Hub, Documents, or App Lounge!
+        if (room == RoomType.PHOTOS || room == RoomType.AUDIO || room == RoomType.DOCUMENTS || room == RoomType.APPS) {
             if (cinemaPlayer?.isPlaying == true) cinemaPlayer?.pause()
         }
-        // Auto-pause Music Hub when entering Photos, Cinema, or Documents!
-        if (room == RoomType.PHOTOS || room == RoomType.VIDEOS || room == RoomType.DOCUMENTS) {
+        // Auto-pause Music Hub when entering Photos, Cinema, Documents, or App Lounge!
+        if (room == RoomType.PHOTOS || room == RoomType.VIDEOS || room == RoomType.DOCUMENTS || room == RoomType.APPS) {
             if (musicPlayer?.isPlaying == true) musicPlayer?.pause()
+        }
+        if (room == RoomType.APPS) {
+            roomSubText.text = "App Lounge · ${appLoungeOverlay.activeApp.name}"
+            appLoungeOverlay.onEnterLoungeRoom()
+            scheduleAppWallPreview(500L)
+        } else {
+            appLoungeOverlay.onLeaveLoungeRoom()
         }
 
         if (room == RoomType.VIDEOS && renderer.getActiveVideoList().isNotEmpty() && cinemaPlayer?.playbackState == Player.STATE_IDLE) {
@@ -1322,6 +1363,115 @@ class MainActivity : AppCompatActivity() {
         styleTab(tabVideos, active == RoomType.VIDEOS)
         styleTab(tabAudio, active == RoomType.AUDIO)
         styleTab(tabDocs, active == RoomType.DOCUMENTS)
+        styleTab(tabApps, active == RoomType.APPS)
+    }
+
+    private fun scheduleAppWallPreview(delayMs: Long) {
+        uiHandler.postDelayed({
+            if (renderer.currentRoom == RoomType.APPS && !appLoungeOverlay.isInteractiveOpen) {
+                val bmp = appLoungeOverlay.captureWallPreviewBitmap()
+                val appName = appLoungeOverlay.activeApp.name
+                val isPort = appLoungeOverlay.isPortraitScreen
+                glView.queueEvent {
+                    renderer.updateAppScreenPreview(bmp, appName, isPort)
+                }
+            }
+        }, delayMs)
+    }
+
+    private fun renderAppLauncherGrid() {
+        mediaWindowTitle.text = "3D App Lounge"
+        val allEntries = appLoungeOverlay.defaultApps + WebAppEntry(
+            "Custom URL", "+URL", "", 0xFFD8AB5C.toInt(), preferPortrait = false
+        )
+        val cols = 4
+        val panelW = mediaWindowPanel.layoutParams.width - dp(20)
+        val cellSize = ((panelW - dp(6) * (cols - 1)) / cols).coerceIn(dp(58), dp(84))
+
+        var i = 0
+        while (i < allEntries.size) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, 0, 0, dp(6))
+            }
+            for (c in 0 until cols) {
+                val idx = i + c
+                if (idx < allEntries.size) {
+                    val app = allEntries[idx]
+                    val isCurrent = app.url.isNotEmpty() && app.url == appLoungeOverlay.activeApp.url
+                    val tile = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        gravity = Gravity.CENTER
+                        background = makePillBg(
+                            0xFF161A28.toInt(),
+                            if (isCurrent) 0xFF00E5FF.toInt() else app.accentColor,
+                            dp(10).toFloat()
+                        )
+                        setPadding(dp(4), dp(4), dp(4), dp(4))
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            closeMediaWindow()
+                            if (app.url.isEmpty()) {
+                                appLoungeOverlay.promptCustomUrl(openInteractive = true)
+                            } else {
+                                appLoungeOverlay.launchApp(app, openInteractive = true)
+                            }
+                        }
+                    }
+                    val badge = TextView(this).apply {
+                        text = app.badge
+                        setTextColor(app.accentColor)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                        typeface = Typeface.DEFAULT_BOLD
+                        gravity = Gravity.CENTER
+                    }
+                    val nameLbl = TextView(this).apply {
+                        text = app.name
+                        setTextColor(Color.parseColor("#F4EFE4"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+                        gravity = Gravity.CENTER
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        setPadding(0, dp(3), 0, 0)
+                    }
+                    tile.addView(badge)
+                    tile.addView(nameLbl)
+                    row.addView(tile, LinearLayout.LayoutParams(0, cellSize, 1f).apply {
+                        if (c < cols - 1) marginEnd = dp(6)
+                    })
+                } else {
+                    row.addView(View(this), LinearLayout.LayoutParams(0, cellSize, 1f).apply {
+                        if (c < cols - 1) marginEnd = dp(6)
+                    })
+                }
+            }
+            mediaWindowRows.addView(row)
+            i += cols
+        }
+
+        // Quick action row at bottom of App Window: Interactive Use Screen + Toggle 16:9 / 9:16
+        val actionBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        val useBtn = makeChipButton("Use Screen", 0xFF00E5FF.toInt(), Color.parseColor("#08141E")).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setOnClickListener {
+                closeMediaWindow()
+                appLoungeOverlay.enterInteractiveMode()
+            }
+        }
+        val ratioToggle = makeChipButton("16:9 / 9:16", 0xAA262238.toInt(), Color.parseColor("#F0C987")).apply {
+            setOnClickListener {
+                closeMediaWindow()
+                appLoungeOverlay.toggleScreenRatio()
+                scheduleAppWallPreview(120L)
+            }
+        }
+        actionBar.addView(useBtn, LinearLayout.LayoutParams(0, dp(32), 1f).apply { marginEnd = dp(6) })
+        actionBar.addView(ratioToggle, LinearLayout.LayoutParams(0, dp(32), 1f))
+        mediaWindowRows.addView(actionBar)
     }
 
     private fun updateFpsLabel() {
@@ -1560,6 +1710,18 @@ class MainActivity : AppCompatActivity() {
                 musicTimelineSeek.progress = ((pos * 1000L) / dur).toInt().coerceIn(0, 1000)
             }
         }
+        if (renderer.currentRoom == RoomType.APPS && !appLoungeOverlay.isInteractiveOpen) {
+            val now = System.currentTimeMillis()
+            if (now - lastAppPreviewMs > 1200L) {
+                lastAppPreviewMs = now
+                val bmp = appLoungeOverlay.captureWallPreviewBitmap()
+                val appName = appLoungeOverlay.activeApp.name
+                val isPort = appLoungeOverlay.isPortraitScreen
+                glView.queueEvent {
+                    renderer.updateAppScreenPreview(bmp, appName, isPort)
+                }
+            }
+        }
     }
 
     private fun requiredPermissions(): Array<String> {
@@ -1652,6 +1814,7 @@ class MainActivity : AppCompatActivity() {
         uiHandler.removeCallbacks(progressTicker)
         cinemaPlayer?.pause()
         musicPlayer?.pause()
+        appLoungeOverlay.onLeaveLoungeRoom()
         renderer.setVideoPlaybackActive(false, currentVideoIndex)
         renderer.setMusicPlaybackActive(false, currentAudioIndex)
         glView.onPause()
@@ -1669,6 +1832,7 @@ class MainActivity : AppCompatActivity() {
         lightboxBitmap?.recycle()
         lightboxBitmap = null
         thumbCache.evictAll()
+        appLoungeOverlay.release()
         renderer.release()
     }
 }

@@ -43,7 +43,10 @@ enum class TargetType {
     SOFA_SIT,
     SOFA_STAND,
     CINEMA_SCREEN,
-    DJ_BOOTH
+    DJ_BOOTH,
+    PORTAL_APPS,
+    PORTAL_LOBBY,
+    APP_SCREEN
 }
 
 data class TargetInfo(
@@ -91,6 +94,13 @@ class GalleryRenderer(
     private var signVideosTexId = 0
     private var signAudioTexId = 0
     private var signDocsTexId = 0
+    private var signAppsTexId = 0
+
+    // Live 3D App Lounge Screen state
+    private var appScreenTexId = 0
+    @Volatile private var pendingAppBitmap: Bitmap? = null
+    @Volatile private var appScreenTitle = "YouTube"
+    @Volatile private var appScreenPortrait = false
 
     // Dynamic custom-door nameplate textures
     private val doorSignTextures = ConcurrentHashMap<String, Int>()
@@ -289,6 +299,19 @@ class GalleryRenderer(
             RoomType.DOCUMENTS -> {
                 camX = 0f; camZ = 7.6f; camYaw = PI.toFloat() // face +Z down library corridor
             }
+            RoomType.APPS -> {
+                camX = 27.5f; camZ = 0f; camYaw = -(PI * 0.5).toFloat() // face +X toward giant 3D App Screen
+            }
+        }
+    }
+
+    fun updateAppScreenPreview(bmp: Bitmap?, appName: String, isPortrait: Boolean) {
+        appScreenTitle = appName
+        appScreenPortrait = isPortrait
+        if (bmp != null) {
+            val old = pendingAppBitmap
+            pendingAppBitmap = bmp
+            old?.recycle()
         }
     }
 
@@ -451,6 +474,11 @@ class GalleryRenderer(
             createSignBitmap("DOCUMENTS", "3D Library & PDF Archive", 0xFF7FD6A4.toInt()),
             repeat = false
         )
+        signAppsTexId = uploadBitmapTexture(
+            createSignBitmap("APP LOUNGE", "YouTube, TikTok & Web Apps", 0xFF00E5FF.toInt()),
+            repeat = false
+        )
+        appScreenTexId = 0
 
         setupVideoSurfaceTexture()
         loadedTextures.clear()
@@ -494,6 +522,7 @@ class GalleryRenderer(
         }
 
         processPendingTextureUpload()
+        processPendingAppScreenUpload()
         updateMovement(dt)
 
         audioUpdateAccum += dt
@@ -579,6 +608,7 @@ class GalleryRenderer(
             if (showCinema) renderCinemaRoom()
             if (showAudio) renderAudioRoom()
             if (showDocs) renderDocumentsRoom()
+            if (currentRoom == RoomType.APPS) renderAppLoungeRoom()
             renderSwingingDoors()
         }
 
@@ -681,6 +711,15 @@ class GalleryRenderer(
                     x = x.coerceIn(maxPhotoEndX, -6.35f)
                 }
             }
+            camX > 22.0f -> {
+                if (x < 24.45f && abs(z) < 1.05f) {
+                    camX = 4.40f; camZ = 4.55f; camYaw = 0f
+                    updateCurrentRoomIfChanged(force = false)
+                    return
+                }
+                x = x.coerceIn(24.45f, 34.3f)
+                z = z.coerceIn(-4.95f, 4.95f)
+            }
             camX > 6.0f -> {
                 if (x < 6.35f) {
                     if (audioOpen && abs(z) < 0.92f) z = z.coerceIn(-0.92f, 0.92f) else x = 6.35f
@@ -695,6 +734,11 @@ class GalleryRenderer(
                     if (cinemaOpen && abs(x) < 0.92f) x = x.coerceIn(-0.92f, 0.92f) else z = -5.55f
                 }
                 if (z > 5.55f) {
+                    if (x in 3.55f..5.25f) {
+                        placePlayerInRoom(RoomType.APPS)
+                        updateCurrentRoomIfChanged(force = false)
+                        return
+                    }
                     if (docsOpen && abs(x) < 0.92f) x = x.coerceIn(-0.92f, 0.92f) else z = 5.55f
                 }
                 if (x < -5.55f) {
@@ -730,6 +774,7 @@ class GalleryRenderer(
             camZ < -6.0f -> RoomType.VIDEOS
             camZ > 6.0f -> RoomType.DOCUMENTS
             camX < -6.0f -> RoomType.PHOTOS
+            camX > 22.0f -> RoomType.APPS
             camX > 6.0f -> RoomType.AUDIO
             else -> RoomType.LOBBY
         }
@@ -839,6 +884,13 @@ class GalleryRenderer(
             val s = slots[i]
             drawCustomRoomDoor(othersRooms[i], s[0], s[1], s[2], s[3], s[4])
         }
+
+        // Cyber App Lounge Portal in Lobby South-East corner
+        drawBox(3.45f, 1.75f, 5.93f, 0.16f, 3.5f, 0.22f, 0.0f, 0.90f, 1.0f, 0.55f, 0.9f)
+        drawBox(5.35f, 1.75f, 5.93f, 0.16f, 3.5f, 0.22f, 0.0f, 0.90f, 1.0f, 0.55f, 0.9f)
+        drawBox(4.40f, 3.48f, 5.93f, 2.06f, 0.16f, 0.24f, 0.0f, 0.90f, 1.0f, 0.55f, 0.9f)
+        drawPlane(4.40f, 1.72f, 5.95f, 0f, 180f, 1.76f, 3.42f, 0.04f, 0.18f, 0.26f, 0, 0.45f, 0.6f)
+        drawPlane(4.40f, 4.02f, 5.91f, 0f, 180f, 1.85f, 0.78f, 1f, 1f, 1f, signAppsTexId, 0f, 0f, unlit = true)
     }
 
     private fun renderSwingingDoors() {
@@ -1588,6 +1640,8 @@ class GalleryRenderer(
                 }
             }
 
+            val distAppPortal = hypot(camX - 4.40f, camZ - 5.93f)
+            val distAppExit = hypot(camX - 24.10f, camZ - 0f)
             val distCinemaGate = hypot(camX - 0f, camZ - (-6.0f))
             val distPhotosGate = hypot(camX - (-6.0f), camZ - 0f)
             val distAudioGate = hypot(camX - 6.0f, camZ - 0f)
@@ -1601,6 +1655,8 @@ class GalleryRenderer(
                     "Enter: ${nearestCustom.folder.name}",
                     nearestCustom.folder.id
                 )
+                currentRoom == RoomType.LOBBY && distAppPortal < 2.35f -> TargetInfo(TargetType.PORTAL_APPS, -1, "Enter App Lounge")
+                currentRoom == RoomType.APPS && distAppExit < 2.35f -> TargetInfo(TargetType.PORTAL_LOBBY, -1, "Return to Lobby")
                 distCinemaGate < 2.45f -> TargetInfo(TargetType.GATE_CINEMA, -1, if (cinemaDoorWantedOpen) "Close Gate" else "Open Gate")
                 distPhotosGate < 2.45f -> TargetInfo(TargetType.GATE_PHOTOS, -1, if (photosDoorWantedOpen) "Close Gate" else "Open Gate")
                 distAudioGate < 2.45f -> TargetInfo(TargetType.GATE_AUDIO, -1, if (audioDoorWantedOpen) "Close Gate" else "Open Gate")
@@ -1694,6 +1750,18 @@ class GalleryRenderer(
                         if (abs(hz) < 2.2f && hy in 0.6f..2.6f) {
                             val title = getActiveAudioList().getOrNull(currentAudioIndex)?.title ?: "DJ Booth"
                             return TargetInfo(TargetType.DJ_BOOTH, currentAudioIndex, title)
+                        }
+                    }
+                }
+            }
+            RoomType.APPS -> {
+                if (dirX > 0.25f) {
+                    val t = (35.75f - camX) / dirX
+                    if (t in 0.8f..11.5f) {
+                        val hz = camZ + dirZ * t
+                        val hy = eyeY + dirY * t
+                        if (abs(hz) < 3.1f && hy in 0.6f..4.3f) {
+                            return TargetInfo(TargetType.APP_SCREEN, -1, "Use Screen: $appScreenTitle")
                         }
                     }
                 }
@@ -2035,6 +2103,76 @@ class GalleryRenderer(
     }
 
     private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+
+    private fun processPendingAppScreenUpload() {
+        val bmp = pendingAppBitmap ?: return
+        pendingAppBitmap = null
+        try {
+            if (appScreenTexId != 0) {
+                GLES20.glDeleteTextures(1, intArrayOf(appScreenTexId), 0)
+            }
+            appScreenTexId = uploadBitmapTexture(bmp, repeat = false)
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    private fun renderAppLoungeRoom() {
+        val wR = lerp(0.055f, 0.82f, currentDay)
+        val wG = lerp(0.068f, 0.82f, currentDay)
+        val wB = lerp(0.115f, 0.80f, currentDay)
+        val fR = lerp(0.11f, 0.74f, currentDay)
+        val fG = lerp(0.14f, 0.74f, currentDay)
+        val fB = lerp(0.21f, 0.72f, currentDay)
+
+        val rgbR = 0.25f + 0.35f * sin(animTime * 1.4f)
+        val rgbG = 0.75f + 0.25f * sin(animTime * 1.4f + 2.0f)
+        val rgbB = 1.0f
+
+        drawPlane(30.0f, 0f, 0f, -90f, 0f, 12f, 11f, fR, fG, fB, floorTexId, 0f, 0.85f)
+        drawPlane(30.0f, 4.6f, 0f, 90f, 0f, 12f, 11f, wR * 0.70f, wG * 0.70f, wB * 0.78f, 0, 0f, 0f)
+        drawPlane(36.0f, 2.3f, 0f, 0f, -90f, 11f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
+        drawPlane(30.0f, 2.3f, -5.5f, 0f, 0f, 12f, 4.6f, wR * 0.92f, wG * 0.92f, wB * 0.96f, 0, 0f, 0.08f)
+        drawPlane(30.0f, 2.3f, 5.5f, 0f, 180f, 12f, 4.6f, wR * 0.92f, wG * 0.92f, wB * 0.96f, 0, 0f, 0.08f)
+        drawPlane(24.0f, 2.3f, 0f, 0f, 90f, 11f, 4.6f, wR, wG, wB, 0, 0f, 0.08f)
+
+        // West Exit Portal back to Central Lobby
+        drawBox(24.06f, 1.75f, -1.1f, 0.16f, 3.5f, 0.16f, 0.85f, 0.67f, 0.36f, 0.55f, 0.9f)
+        drawBox(24.06f, 1.75f, 1.1f, 0.16f, 3.5f, 0.16f, 0.85f, 0.67f, 0.36f, 0.55f, 0.9f)
+        drawBox(24.06f, 3.48f, 0f, 0.18f, 0.16f, 2.36f, 0.85f, 0.67f, 0.36f, 0.55f, 0.9f)
+        drawPlane(24.04f, 1.72f, 0f, 0f, 90f, 2.04f, 3.42f, 0.16f, 0.13f, 0.08f, 0, 0.45f, 0.6f)
+
+        // Cyber Neon Ceiling & Floor Strips
+        drawBox(30.0f, 4.12f, -5.42f, 10.8f, 0.07f, 0.06f, rgbR, rgbG, rgbB, 0.85f, 0f)
+        drawBox(30.0f, 4.12f, 5.42f, 10.8f, 0.07f, 0.06f, rgbR, rgbG, rgbB, 0.85f, 0f)
+        drawBox(30.0f, 0.015f, 0f, 9.6f, 0.02f, 0.07f, 0.0f, 0.90f, 1.0f, 0.45f, 0.8f)
+
+        // Sleek Cyber Media Desk & Flanking RGB Speakers
+        drawBox(35.25f, 0.36f, 0f, 0.85f, 0.72f, 5.2f, 0.10f, 0.11f, 0.16f, 0.06f, 0.75f)
+        drawBox(35.25f, 0.74f, 0f, 0.92f, 0.04f, 5.3f, 0.0f, 0.88f, 1.0f, 0.35f, 0.9f)
+        drawProRgbTowerSpeaker(35.20f, -3.55f, 0.0f, 0.90f, 1.0f, 0.35f, rotY = -90f)
+        drawProRgbTowerSpeaker(35.20f, 3.55f, 0.75f, 0.35f, 1.0f, 0.35f, rotY = -90f)
+
+        // Giant 3D Interactive App Display Screen (auto-switches 16:9 Wide vs 9:16 Portrait!)
+        val scrW = if (appScreenPortrait) 2.25f else 5.6f
+        val scrH = if (appScreenPortrait) 3.75f else 3.15f
+        val scrY = 2.52f
+        val scrX = 35.78f
+        drawBox(scrX + 0.07f, scrY, 0f, 0.14f, scrH + 0.24f, scrW + 0.24f, 0.05f, 0.06f, 0.09f, 0.08f, 0.9f)
+        val texToUse = if (appScreenTexId != 0) appScreenTexId else signAppsTexId
+        drawPlane(scrX - 0.01f, scrY, 0f, 0f, -90f, scrW, scrH, 1f, 1f, 1f, texToUse, 0f, 0f, unlit = true)
+
+        // Night cyber screen ambient spill glow
+        val nightFactor = 1f - currentDay
+        if (nightFactor > 0.05f) {
+            GLES20.glEnable(GLES20.GL_BLEND)
+            GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE)
+            GLES20.glDepthMask(false)
+            drawGlowPlane(35.92f, scrY, 0f, 0f, -90f, scrW + 3.2f, scrH + 2.0f, 0.15f, 0.75f, 1.0f, nightFactor * 0.45f)
+            GLES20.glDepthMask(true)
+            GLES20.glDisable(GLES20.GL_BLEND)
+        }
+    }
 
     fun release() {
         decodeExecutor.shutdownNow()
