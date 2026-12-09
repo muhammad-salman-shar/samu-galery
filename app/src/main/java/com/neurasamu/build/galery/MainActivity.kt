@@ -65,8 +65,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fpsBtn: TextView
     private lateinit var dayBtn: TextView
     private lateinit var coopBtn: TextView
+    private lateinit var camModeBtn: TextView
     private lateinit var emoteBtn: TextView
     private lateinit var micBtn: TextView
+    private var isThirdPersonCam = false
     private lateinit var chatBtn: TextView
     private lateinit var miniMapView: MiniMapView
     private lateinit var createRoomBtn: TextView
@@ -131,6 +133,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var coopOverlay: CoopOverlay
     private lateinit var coopManager: CoopMultiplayerManager
     private lateinit var avatarOverlay: AvatarCustomizationOverlay
+    private lateinit var emoteWheelOverlay: EmoteWheelOverlay
     private lateinit var soundFx: SoundEffectsManager
     private lateinit var lockManager: RoomLockManager
     private lateinit var doorLockOverlay: DoorLockOverlay
@@ -457,14 +460,37 @@ class MainActivity : AppCompatActivity() {
             },
             onStartGallery = { prof ->
                 localAvatarProfile = prof
+                avatarOverlay.visibility = View.GONE
                 renderer.setLocalAvatarProfile(prof)
                 coopManager.sendAvatarProfile(prof)
+                roomSubText.text = "Entrance · Enter SaMu Gallery"
                 topHudWrapper.visibility = if (isHudVisible) View.VISIBLE else View.GONE
                 crosshairRing.visibility = if (isHudVisible) View.VISIBLE else View.GONE
                 miniMapView.visibility = if (isHudVisible) View.VISIBLE else View.GONE
                 glView.queueEvent { renderer.startFromWardrobe() }
             }
         )
+        emoteWheelOverlay = EmoteWheelOverlay(
+            context = this,
+            onSelectEmote = { em ->
+                soundFx.playEmotePop()
+                renderer.triggerLocalEmote(em)
+                if (::coopManager.isInitialized) coopManager.sendEmote(em)
+            },
+            onOpenAvatarStudio = {
+                closeMediaWindow()
+                topHudWrapper.visibility = View.GONE
+                crosshairRing.visibility = View.GONE
+                miniMapView.visibility = View.GONE
+                avatarOverlay.visibility = View.VISIBLE
+                glView.queueEvent { renderer.openWardrobeMode() }
+            }
+        )
+        root.addView(
+            emoteWheelOverlay,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+
         root.addView(
             avatarOverlay,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -536,6 +562,7 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
+                    emoteWheelOverlay.visibility == View.VISIBLE -> emoteWheelOverlay.close()
                     doorLockOverlay.visibility == View.VISIBLE -> doorLockOverlay.close()
                     coopOverlay.visibility == View.VISIBLE -> coopOverlay.close()
                     gameRoomOverlay.visibility == View.VISIBLE -> gameRoomOverlay.close()
@@ -582,6 +609,7 @@ class MainActivity : AppCompatActivity() {
         val joyMaxRadius = dp(58).toFloat()
         view.setOnTouchListener { v, event ->
             if ((::avatarOverlay.isInitialized && avatarOverlay.visibility == View.VISIBLE) ||
+                (::emoteWheelOverlay.isInitialized && emoteWheelOverlay.visibility == View.VISIBLE) ||
                 (::doorLockOverlay.isInitialized && doorLockOverlay.visibility == View.VISIBLE) ||
                 coopOverlay.visibility == View.VISIBLE ||
                 (::gameRoomOverlay.isInitialized && gameRoomOverlay.visibility == View.VISIBLE) ||
@@ -771,9 +799,18 @@ class MainActivity : AppCompatActivity() {
         }
         topBar.addView(coopBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply { marginEnd = dp(4) })
 
+        camModeBtn = makeChipButton("1P", 0xAA1F2B3E.toInt(), Color.parseColor("#F0C987")).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setOnClickListener { toggleCameraPerspective() }
+        }
+        topBar.addView(camModeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply { marginEnd = dp(4) })
+
         emoteBtn = makeChipButton("Emote", 0xAA2B2244.toInt(), Color.parseColor("#FFE082")).apply {
             typeface = Typeface.DEFAULT_BOLD
-            setOnClickListener { promptEmoteOrAvatar() }
+            setOnClickListener {
+                closeMediaWindow()
+                emoteWheelOverlay.open()
+            }
         }
         topBar.addView(emoteBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply { marginEnd = dp(4) })
 
@@ -1770,6 +1807,7 @@ class MainActivity : AppCompatActivity() {
             TargetType.GATE_APPS -> guardDoorToggle("MAIN_APPS", "App Lounge") { renderer.toggleAppGate() }
             TargetType.GATE_DRAWING -> guardDoorToggle("MAIN_DRAWING", "Drawing Room") { renderer.toggleDrawGate() }
             TargetType.GATE_GAME -> guardDoorToggle("MAIN_GAME", "Game Room") { renderer.toggleGameGate() }
+            TargetType.GATE_ENTRANCE -> glView.queueEvent { renderer.toggleEntranceGate() }
             TargetType.CUSTOM_DOOR -> {
                 val folder = customFolders.firstOrNull { it.id == currentTarget.customFolderId }
                 if (folder != null) tryEnterCustomFolder(folder)
@@ -1816,6 +1854,7 @@ class MainActivity : AppCompatActivity() {
             target.type == TargetType.GATE_APPS ||
             target.type == TargetType.GATE_DRAWING ||
             target.type == TargetType.DOOR_LOCKER ||
+            target.type == TargetType.GATE_ENTRANCE ||
             target.type == TargetType.GATE_GAME ||
             target.type == TargetType.GAME_CHAIR_SIT ||
             target.type == TargetType.GAME_TABLE ||
@@ -2571,6 +2610,19 @@ class MainActivity : AppCompatActivity() {
         } else {
             glView.queueEvent { action() }
         }
+    }
+
+    private fun toggleCameraPerspective() {
+        isThirdPersonCam = !isThirdPersonCam
+        camModeBtn.text = if (isThirdPersonCam) "3P" else "1P"
+        camModeBtn.background = makePillBg(
+            if (isThirdPersonCam) 0xFF00E5FF.toInt() else 0xAA1F2B3E.toInt(),
+            0x55D8AB5C.toInt(),
+            dp(14).toFloat()
+        )
+        camModeBtn.setTextColor(if (isThirdPersonCam) Color.parseColor("#08141E") else Color.parseColor("#F0C987"))
+        glView.queueEvent { renderer.setThirdPersonMode(isThirdPersonCam) }
+        Toast.makeText(this, if (isThirdPersonCam) "Camera: 3rd-Person (Free Fire)" else "Camera: 1st-Person", Toast.LENGTH_SHORT).show()
     }
 
     private fun promptEmoteOrAvatar() {

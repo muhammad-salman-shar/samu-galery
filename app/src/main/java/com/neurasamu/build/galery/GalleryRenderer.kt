@@ -55,6 +55,7 @@ enum class TargetType {
     APP_SCREEN,
     APP_SOFA_SIT,
     GATE_GAME,
+    GATE_ENTRANCE,
     CLASS_CHAIR_SIT,
     GAME_CHAIR_SIT,
     GAME_TABLE,
@@ -120,6 +121,11 @@ class GalleryRenderer(
     private var signAppsTexId = 0
     private var signDrawTexId = 0
     private var signGameTexId = 0
+    private var signEntranceTexId = 0
+    @Volatile var inEntranceStudio = true
+        private set
+    @Volatile private var entranceDoorWantedOpen = false
+    private var entranceDoorAngle = 0f
     private var drawBoardTexId = 0
     private var gameTableTexId = 0
     @Volatile private var pendingGameBitmap: Bitmap? = null
@@ -164,12 +170,19 @@ class GalleryRenderer(
     private val avatarRenderer = AvatarRenderer()
     var onDoorSound: ((isOpen: Boolean) -> Unit)? = null
 
-    // 3D Avatar Customization Start Stage & Cinematic Drop-In
+    // 3D Avatar Customization Start Stage & Cinematic Drop-In (inside Entrance Studio)
     @Volatile var isWardrobeMode = true
         private set
-    private var wardrobeAvatarYaw = 0f
+    private var wardrobeAvatarYaw = PI.toFloat()
     private var dropAnimActive = false
     private var dropAnimProgress = 1f
+
+    // 1st-Person / Free Fire 3rd-Person Camera Switch + Local Walking Avatar
+    @Volatile var isThirdPersonMode = false
+        private set
+    private var thirdPersonBlend = 0f
+    private var localWalkSpeed = 0f
+    private var localWalkPhase = 0f
 
     // Local & Peer Avatar Customization + Live Emotes
     @Volatile private var localAvatarProfile = AvatarCustomization()
@@ -177,6 +190,7 @@ class GalleryRenderer(
     @Volatile private var localEmote = AvatarEmote.NONE
     @Volatile private var localEmoteStartMs = 0L
     @Volatile private var localEmoteEndMs = 0L
+    private var localEmoteBodyYaw = 0f
     @Volatile private var peerEmote = AvatarEmote.NONE
     @Volatile private var peerEmoteStartMs = 0L
     @Volatile private var peerEmoteEndMs = 0L
@@ -277,8 +291,8 @@ class GalleryRenderer(
     @Volatile private var targetDay = 0f
     private var currentDay = 0f
 
-    @Volatile var camX = 0f
-    @Volatile var camZ = 2.6f
+    @Volatile var camX = -16.0f
+    @Volatile var camZ = 17.5f
     @Volatile var camYaw = 0f
     private var camPitch = 0f
     private var velX = 0f
@@ -356,6 +370,9 @@ class GalleryRenderer(
     }
 
     fun enterCustomRoom(folder: CustomRoomFolder) {
+        inEntranceStudio = false
+        isWardrobeMode = false
+        dropAnimActive = false
         activeCustomFolder = folder
         isSeated = false
         velX = 0f
@@ -575,14 +592,27 @@ class GalleryRenderer(
         wardrobeAvatarYaw += dx * 0.011f
     }
 
+    fun toggleEntranceGate() {
+        entranceDoorWantedOpen = !entranceDoorWantedOpen
+        onDoorSound?.invoke(entranceDoorWantedOpen)
+    }
+
+    fun setThirdPersonMode(enabled: Boolean) {
+        isThirdPersonMode = enabled
+    }
+
     fun openWardrobeMode() {
+        activeCustomFolder = null
         isSeated = false
         seatedInAppLounge = false
         seatedChairIndex = -1
+        seatedGameChair = -1
         velX = 0f; velZ = 0f
-        camX = 0f; camZ = 2.6f
+        inEntranceStudio = true
+        entranceDoorWantedOpen = false
+        camX = -16.0f; camZ = 17.5f
         camYaw = 0f; camPitch = 0f
-        wardrobeAvatarYaw = 0f
+        wardrobeAvatarYaw = PI.toFloat()
         dropAnimActive = false
         dropAnimProgress = 0f
         isWardrobeMode = true
@@ -590,11 +620,11 @@ class GalleryRenderer(
     }
 
     fun startFromWardrobe() {
-        if (!isWardrobeMode) return
         isWardrobeMode = false
         dropAnimActive = true
         dropAnimProgress = 0f
-        camX = 0f; camZ = 2.6f
+        inEntranceStudio = true
+        camX = -16.0f; camZ = 17.5f
         camYaw = 0f; camPitch = 0f
         velX = 0f; velZ = 0f
     }
@@ -604,6 +634,7 @@ class GalleryRenderer(
         localEmote = emote
         localEmoteStartMs = now
         localEmoteEndMs = now + emote.durationMs
+        localEmoteBodyYaw = camYaw
     }
 
     fun triggerPeerEmote(emote: AvatarEmote) {
@@ -733,6 +764,9 @@ class GalleryRenderer(
     }
 
     fun teleportToRoom(room: RoomType) {
+        inEntranceStudio = false
+        isWardrobeMode = false
+        dropAnimActive = false
         activeCustomFolder = null
         isSeated = false
         velX = 0f; velZ = 0f
@@ -839,6 +873,10 @@ class GalleryRenderer(
             createSignBitmap("GAME ROOM", "3D Arcade · Connect 4", 0xFF9D6BFF.toInt()),
             repeat = false
         )
+        signEntranceTexId = uploadBitmapTexture(
+            createSignBitmap("ENTER IN SAMU GALLERY", "Photos · Cinema · Music · Apps · Games", 0xFFD8AB5C.toInt()),
+            repeat = false
+        )
         appScreenTexId = 0
         drawBoardTexId = 0
         gameTableTexId = 0
@@ -883,6 +921,7 @@ class GalleryRenderer(
         appDoorAngle += ((if (appDoorWantedOpen) 88f else 0f) - appDoorAngle) * min(1f, dt * 6.5f)
         drawDoorAngle += ((if (drawDoorWantedOpen) 88f else 0f) - drawDoorAngle) * min(1f, dt * 6.5f)
         gameDoorAngle += ((if (gameDoorWantedOpen) 88f else 0f) - gameDoorAngle) * min(1f, dt * 6.5f)
+        entranceDoorAngle += ((if (entranceDoorWantedOpen) 88f else 0f) - entranceDoorAngle) * min(1f, dt * 6.5f)
 
         val wantEye = if (isSeated) 1.24f else 1.68f
         seatEyeHeight += (wantEye - seatEyeHeight) * min(1f, dt * 8f)
@@ -929,12 +968,19 @@ class GalleryRenderer(
             if (dropAnimProgress >= 1f) dropAnimActive = false
         }
         val wantEmoteCam = (!isWardrobeMode && !dropAnimActive && localEmote != AvatarEmote.NONE)
-        emoteCamBlend += ((if (wantEmoteCam) 1f else 0f) - emoteCamBlend) * min(1f, dt * 7f)
+        emoteCamBlend += ((if (wantEmoteCam) 1f else 0f) - emoteCamBlend) * min(1f, dt * 7.5f)
+        val wantTp = (!isWardrobeMode && !dropAnimActive && isThirdPersonMode)
+        thirdPersonBlend += ((if (wantTp) 1f else 0f) - thirdPersonBlend) * min(1f, dt * 8.0f)
 
-        val bob = if (!isSeated && !isWardrobeMode && headBobEnabled) {
+        val bob = if (!isSeated && !isWardrobeMode && !isThirdPersonMode && headBobEnabled) {
             sin(bobPhase) * 0.030f * min(1f, hypot(velX, velZ) / 3f)
         } else 0f
         val eyeY = seatEyeHeight + bob
+
+        val fwdX = -sin(camYaw)
+        val fwdZ = -cos(camYaw)
+        val rightX = cos(camYaw)
+        val rightZ = -sin(camYaw)
 
         val renderCamX: Float
         val renderCamY: Float
@@ -944,39 +990,59 @@ class GalleryRenderer(
         val lookZ: Float
 
         if (isWardrobeMode) {
-            // Hero 3D Wardrobe Camera framing the customized avatar in front of the player
-            renderCamX = 0f
-            renderCamY = 1.42f
-            renderCamZ = 0.25f
-            lookX = 0f
+            renderCamX = -16.0f
+            renderCamY = 1.40f
+            renderCamZ = 19.85f
+            lookX = -16.0f
             lookY = 1.08f
-            lookZ = 2.60f
+            lookZ = 17.50f
         } else if (dropAnimActive) {
-            // Smooth cubic ease-in-out glide from Wardrobe Camera right into 1st-person eyes!
             val p = dropAnimProgress
             val ease = if (p < 0.5f) 4f * p * p * p else 1f - ((-2f * p + 2f).let { it * it * it }) / 2f
-            renderCamX = lerp(0f, camX, ease)
-            renderCamY = lerp(1.42f, eyeY, ease)
-            renderCamZ = lerp(0.25f, camZ, ease)
-            lookX = lerp(0f, camX - sin(camYaw) * cos(camPitch), ease)
+            val targetCamX = if (isThirdPersonMode) camX - fwdX * 2.2f + rightX * 0.22f else camX
+            val targetCamY = if (isThirdPersonMode) 1.80f else eyeY
+            val targetCamZ = if (isThirdPersonMode) camZ - fwdZ * 2.2f + rightZ * 0.22f else camZ
+            renderCamX = lerp(-16.0f, targetCamX, ease)
+            renderCamY = lerp(1.40f, targetCamY, ease)
+            renderCamZ = lerp(19.85f, targetCamZ, ease)
+            lookX = lerp(-16.0f, camX + fwdX * 3.0f, ease)
             lookY = lerp(1.08f, eyeY + sin(camPitch), ease)
-            lookZ = lerp(2.60f, camZ - cos(camYaw) * cos(camPitch), ease)
+            lookZ = lerp(17.50f, camZ + fwdZ * 3.0f, ease)
         } else if (emoteCamBlend > 0.02f) {
-            // Smooth 3rd-person camera pullback so player watches their own Emote live!
-            val pull = 1.85f * emoteCamBlend
-            renderCamX = camX - sin(camYaw) * pull
-            renderCamY = lerp(eyeY, 1.48f, emoteCamBlend)
-            renderCamZ = camZ - cos(camYaw) * pull
-            lookX = lerp(camX - sin(camYaw) * cos(camPitch), camX, emoteCamBlend)
-            lookY = lerp(eyeY + sin(camPitch), 1.15f, emoteCamBlend)
-            lookZ = lerp(camZ - cos(camYaw) * cos(camPitch), camZ, emoteCamBlend)
+            val rawEx = camX + fwdX * 2.15f + rightX * 0.52f
+            val rawEz = camZ + fwdZ * 2.15f + rightZ * 0.52f
+            val clampedE = clampCamInsideRoom(rawEx, rawEz)
+            val tpC = if (thirdPersonBlend > 0.02f) {
+                clampCamInsideRoom(camX - fwdX * 2.30f + rightX * 0.24f, camZ - fwdZ * 2.30f + rightZ * 0.24f)
+            } else (camX to camZ)
+            val baseCx = lerp(camX, tpC.first, thirdPersonBlend)
+            val baseCz = lerp(camZ, tpC.second, thirdPersonBlend)
+            val baseCy = lerp(eyeY, if (isSeated) 1.56f else 1.82f, thirdPersonBlend)
+
+            renderCamX = lerp(baseCx, clampedE.first, emoteCamBlend)
+            renderCamY = lerp(baseCy, if (isSeated) 1.38f else 1.48f, emoteCamBlend)
+            renderCamZ = lerp(baseCz, clampedE.second, emoteCamBlend)
+            lookX = lerp(camX + fwdX * 3.0f, camX, emoteCamBlend)
+            lookY = lerp(eyeY + sin(camPitch), if (isSeated) 0.96f else 1.12f, emoteCamBlend)
+            lookZ = lerp(camZ + fwdZ * 3.0f, camZ, emoteCamBlend)
+        } else if (thirdPersonBlend > 0.02f) {
+            val rawTpX = camX - fwdX * 2.35f + rightX * 0.24f
+            val rawTpZ = camZ - fwdZ * 2.35f + rightZ * 0.24f
+            val clamped = clampCamInsideRoom(rawTpX, rawTpZ)
+            val tpY = ((if (isSeated) 1.54f else 1.82f) - sin(camPitch) * 0.72f).coerceIn(0.65f, 3.85f)
+            renderCamX = lerp(camX, clamped.first, thirdPersonBlend)
+            renderCamY = lerp(eyeY, tpY, thirdPersonBlend)
+            renderCamZ = lerp(camZ, clamped.second, thirdPersonBlend)
+            lookX = camX + fwdX * 3.6f + rightX * 0.14f
+            lookY = (if (isSeated) 1.04f else 1.36f) + sin(camPitch) * 2.4f
+            lookZ = camZ + fwdZ * 3.6f + rightZ * 0.14f
         } else {
             renderCamX = camX
             renderCamY = eyeY
             renderCamZ = camZ
-            lookX = camX - sin(camYaw) * cos(camPitch)
+            lookX = camX + fwdX * cos(camPitch)
             lookY = eyeY + sin(camPitch)
-            lookZ = camZ - cos(camYaw) * cos(camPitch)
+            lookZ = camZ + fwdZ * cos(camPitch)
         }
         Matrix.setLookAtM(viewMatrix, 0, renderCamX, renderCamY, renderCamZ, lookX, lookY, lookZ, 0f, 1f, 0f)
         Matrix.multiplyMM(vpMatrix, 0, projMatrix, 0, viewMatrix, 0)
@@ -1033,7 +1099,9 @@ class GalleryRenderer(
         activeDoorPlacements.clear()
         activeLockerPlacements.clear()
 
-        if (activeCustomFolder != null) {
+        if (inEntranceStudio && activeCustomFolder == null) {
+            renderEntranceStudioRoom()
+        } else if (activeCustomFolder != null) {
             // Inside a Category Custom Room: render its dedicated 3D interior cleanly!
             when (currentRoom) {
                 RoomType.PHOTOS -> renderPhotosRoom()
@@ -1125,7 +1193,13 @@ class GalleryRenderer(
         val spd = hypot(velX, velZ)
         if (spd > 0.25f) bobPhase += dt * spd * 2.5f
 
-        if (activeCustomFolder == null) {
+        localWalkSpeed = spd
+        if (spd > 0.22f && !isSeated) {
+            localWalkPhase += dt * 9.5f
+        } else {
+            localWalkPhase *= (1f - min(1f, dt * 8f))
+        }
+        if (activeCustomFolder == null && !inEntranceStudio) {
             updateCurrentRoomIfChanged(force = false)
         }
         onLocalPoseChanged?.invoke(camX, seatEyeHeight, camZ, camYaw, camPitch, currentRoom, isSeated, spd > 0.25f)
@@ -1140,6 +1214,7 @@ class GalleryRenderer(
         val appOpen = !inCustom && appDoorAngle > 45f
         val drawOpen = !inCustom && drawDoorAngle > 45f
         val gameOpen = !inCustom && gameDoorAngle > 45f
+        val entranceOpen = !inCustom && entranceDoorAngle > 45f
 
         var x = nx
         var z = nz
@@ -1151,6 +1226,18 @@ class GalleryRenderer(
         val maxDocEndZ = docsFirstFrameZ() + docPairs * 4.4f + 2.0f
 
         when {
+            // CHECK ENTRANCE STUDIO ROOM FIRST (X in [-22, -10], Z in [12, 22])
+            inEntranceStudio -> {
+                if (z < 12.60f && abs(x - (-16.0f)) < 1.18f && entranceOpen) {
+                    inEntranceStudio = false
+                    entranceDoorWantedOpen = false
+                    camX = 0f; camZ = 4.10f; camYaw = 0f; camPitch = 0f
+                    updateCurrentRoomIfChanged(force = true)
+                    return
+                }
+                x = x.coerceIn(-21.35f, -10.65f)
+                z = z.coerceIn(12.60f, 21.35f)
+            }
             // CHECK GAME ROOM, DRAWING ROOM & APP LOUNGE FIRST
             camX > 22.0f && camZ < -10.0f -> {
                 if (x < 24.45f && abs(z - (-17.0f)) < 1.05f && gameOpen) {
@@ -2212,6 +2299,16 @@ class GalleryRenderer(
             val distSofa = hypot(camX - 0f, camZ - (-10.2f))
 
             found = when {
+                inEntranceStudio -> {
+                    val distEntDoor = hypot(camX - (-16.0f), camZ - 12.10f)
+                    if (distEntDoor < 3.6f) {
+                        TargetInfo(
+                            TargetType.GATE_ENTRANCE,
+                            -1,
+                            if (entranceDoorWantedOpen) "Walk In → SaMu Gallery" else "Open: Enter SaMu Gallery"
+                        )
+                    } else TargetInfo()
+                }
                 aimedLocker != null -> TargetInfo(
                     TargetType.DOOR_LOCKER,
                     -1,
@@ -3272,16 +3369,15 @@ class GalleryRenderer(
     }
 
     private fun renderLocalAvatarIfVisible(nowMs: Long, rCamX: Float, rCamZ: Float) {
-        val showForWardrobe = isWardrobeMode || (dropAnimActive && dropAnimProgress < 0.78f)
-        val showForEmote = emoteCamBlend > 0.08f
-        if (!showForWardrobe && !showForEmote) return
+        val showForWardrobe = isWardrobeMode || (dropAnimActive && dropAnimProgress < 0.72f)
+        val showForTpOrEmote = (emoteCamBlend > 0.08f || thirdPersonBlend > 0.08f)
+        if (!showForWardrobe && !showForTpOrEmote) return
 
         val emTime = ((nowMs - localEmoteStartMs).coerceAtLeast(0L)) / 1000f
         if (showForWardrobe) {
-            // Glowing circular Wardrobe Turntable Platform right under the character!
             val ac = AvatarCustomization.rgbFloats(localAvatarProfile.accentColor)
-            drawCylY(0f, 0.04f, 2.60f, 1.38f, 0.08f, 0.11f, 0.12f, 0.17f, 0.08f, 0.85f)
-            drawCylY(0f, 0.085f, 2.60f, 1.44f, 0.02f, ac[0], ac[1], ac[2], 0.85f, 0.9f)
+            drawCylY(-16.0f, 0.04f, 17.50f, 1.48f, 0.08f, 0.11f, 0.12f, 0.17f, 0.08f, 0.85f)
+            drawCylY(-16.0f, 0.085f, 17.50f, 1.54f, 0.02f, ac[0], ac[1], ac[2], 0.90f, 0.9f)
             avatarRenderer.drawHumanoidAvatar(
                 shader = litShader,
                 vpMatrix = vpMatrix,
@@ -3289,8 +3385,8 @@ class GalleryRenderer(
                 unitBox = unitBox,
                 cylY = cylY,
                 sphere = sphere,
-                x = 0f,
-                z = 2.60f,
+                x = -16.0f,
+                z = 17.50f,
                 yawRad = wardrobeAvatarYaw,
                 pitchRad = 0f,
                 walkPhase = 0f,
@@ -3307,6 +3403,8 @@ class GalleryRenderer(
                 baseY = 0.08f
             )
         } else {
+            val bodyYaw = if (emoteCamBlend > 0.25f) localEmoteBodyYaw else camYaw
+            val moving = (localWalkSpeed > 0.22f && !isSeated)
             avatarRenderer.drawHumanoidAvatar(
                 shader = litShader,
                 vpMatrix = vpMatrix,
@@ -3316,11 +3414,11 @@ class GalleryRenderer(
                 sphere = sphere,
                 x = camX,
                 z = camZ,
-                yawRad = camYaw,
-                pitchRad = camPitch,
-                walkPhase = 0f,
+                yawRad = bodyYaw,
+                pitchRad = if (emoteCamBlend > 0.25f) 0f else camPitch * 0.65f,
+                walkPhase = localWalkPhase,
                 isSeated = isSeated,
-                isMoving = false,
+                isMoving = moving,
                 isHostPeer = (coopRole != CoopRole.GUEST),
                 camX = rCamX,
                 camZ = rCamZ,
@@ -3332,6 +3430,61 @@ class GalleryRenderer(
                 baseY = 0f
             )
         }
+    }
+
+    private fun clampCamInsideRoom(rx: Float, rz: Float): Pair<Float, Float> {
+        val m = 0.35f
+        return when {
+            inEntranceStudio -> rx.coerceIn(-21.6f + m, -10.4f - m) to rz.coerceIn(12.3f + m, 21.7f - m)
+            currentRoom == RoomType.GAME -> rx.coerceIn(24.3f + m, 35.7f - m) to rz.coerceIn(-21.7f + m, -12.3f - m)
+            currentRoom == RoomType.DRAWING -> rx.coerceIn(24.3f + m, 35.7f - m) to rz.coerceIn(12.3f + m, 21.7f - m)
+            currentRoom == RoomType.APPS -> rx.coerceIn(24.3f + m, 35.7f - m) to rz.coerceIn(-5.2f + m, 5.2f - m)
+            currentRoom == RoomType.VIDEOS -> rx.coerceIn(-5.2f + m, 5.2f - m) to rz.coerceIn(-16.1f + m, -6.2f)
+            currentRoom == RoomType.AUDIO -> rx.coerceIn(6.2f, 17.6f - m) to rz.coerceIn(-5.2f + m, 5.2f - m)
+            currentRoom == RoomType.PHOTOS -> rx to rz.coerceIn(-3.3f + m, 3.3f - m)
+            currentRoom == RoomType.DOCUMENTS -> rx.coerceIn(-3.3f + m, 3.3f - m) to rz
+            else -> rx.coerceIn(-5.7f + m, 5.7f - m) to rz.coerceIn(-5.7f + m, 5.7f - m)
+        }
+    }
+
+    private fun renderEntranceStudioRoom() {
+        val wR = lerp(0.10f, 0.88f, currentDay)
+        val wG = lerp(0.11f, 0.86f, currentDay)
+        val wB = lerp(0.16f, 0.82f, currentDay)
+        val fR = lerp(0.13f, 0.78f, currentDay)
+        val fG = lerp(0.14f, 0.76f, currentDay)
+        val fB = lerp(0.19f, 0.72f, currentDay)
+
+        val cx = -16.0f; val cz = 17.0f
+        drawPlane(cx, 0f, cz, -90f, 0f, 12f, 10f, fR, fG, fB, floorTexId, 0f, 0.80f)
+        drawPlane(cx, 4.6f, cz, 90f, 0f, 12f, 10f, wR * 0.80f, wG * 0.80f, wB * 0.84f, 0, 0f, 0f)
+        drawPlane(-10.0f, 2.3f, cz, 0f, -90f, 10f, 4.6f, wR, wG, wB, 0, 0f, 0.10f)
+        drawPlane(-22.0f, 2.3f, cz, 0f, 90f, 10f, 4.6f, wR, wG, wB, 0, 0f, 0.10f)
+        drawPlane(cx, 2.3f, 22.0f, 0f, 180f, 12f, 4.6f, wR * 0.92f, wG * 0.92f, wB * 0.96f, 0, 0f, 0.10f)
+        drawPlane(-19.6f, 2.3f, 12.0f, 0f, 0f, 4.8f, 4.6f, wR, wG, wB, 0, 0f, 0.10f)
+        drawPlane(-12.4f, 2.3f, 12.0f, 0f, 0f, 4.8f, 4.6f, wR, wG, wB, 0, 0f, 0.10f)
+        drawPlane(cx, 4.10f, 12.0f, 0f, 0f, 2.4f, 1.0f, wR, wG, wB, 0, 0f, 0.10f)
+
+        drawBox(cx, 0.015f, 14.8f, 2.3f, 0.03f, 5.2f, 0.24f, 0.10f, 0.14f, 0.08f, 0.15f)
+        drawBox(cx - 1.18f, 0.025f, 14.8f, 0.08f, 0.04f, 5.2f, 0.92f, 0.74f, 0.36f, 0.85f, 0.9f)
+        drawBox(cx + 1.18f, 0.025f, 14.8f, 0.08f, 0.04f, 5.2f, 0.92f, 0.74f, 0.36f, 0.85f, 0.9f)
+
+        drawPlane(cx, 4.56f, cz, 90f, 0f, 4.4f, 4.0f, 1.0f, 0.96f, 0.88f, 0, 0.90f, 0f)
+        drawBox(-21.85f, 2.3f, 14.5f, 0.18f, 4.5f, 0.18f, 0.0f, 0.88f, 1.0f, 0.65f, 0.9f)
+        drawBox(-10.15f, 2.3f, 14.5f, 0.18f, 4.5f, 0.18f, 0.92f, 0.74f, 0.36f, 0.65f, 0.9f)
+
+        if (samuArtTexId != 0) {
+            drawBox(-10.08f, 2.35f, cz, 0.08f, 2.35f, 2.35f, 0.86f, 0.68f, 0.35f, 0.18f, 0.9f)
+            drawPlane(-10.14f, 2.35f, cz, 0f, -90f, 2.15f, 2.15f, 1f, 1f, 1f, samuArtTexId, 0f, 0f, unlit = true)
+        }
+
+        // GRAND "ENTER IN SAMU GALLERY" SWINGING DOORWAY
+        drawBox(cx - 1.24f, 1.80f, 12.05f, 0.18f, 3.6f, 0.26f, 0.92f, 0.74f, 0.36f, 0.65f, 0.95f)
+        drawBox(cx + 1.24f, 1.80f, 12.05f, 0.18f, 3.6f, 0.26f, 0.92f, 0.74f, 0.36f, 0.65f, 0.95f)
+        drawBox(cx, 3.62f, 12.05f, 2.66f, 0.18f, 0.28f, 0.92f, 0.74f, 0.36f, 0.65f, 0.95f)
+        drawPlane(cx, 1.78f, 11.96f, 0f, 0f, 2.32f, 3.52f, 0.22f, 0.18f, 0.10f, 0, 0.78f, 0.6f)
+        drawSwingPortalDoor(cx - 1.15f, 12.04f, 2.30f, 3.50f, entranceDoorAngle, axisX = true, 0.92f, 0.74f, 0.36f)
+        drawPlane(cx, 4.14f, 12.14f, 0f, 0f, 2.95f, 0.82f, 1f, 1f, 1f, signEntranceTexId, 0f, 0f, unlit = true)
     }
 
     private fun drawWallLocker(
