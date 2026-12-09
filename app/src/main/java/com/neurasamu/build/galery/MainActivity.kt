@@ -81,6 +81,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabDocs: TextView
     private lateinit var tabApps: TextView
     private lateinit var tabDraw: TextView
+    private lateinit var tabGame: TextView
 
     private lateinit var crosshairRing: View
     private lateinit var actionPill: TextView
@@ -124,6 +125,7 @@ class MainActivity : AppCompatActivity() {
     // Full-Screen Overlays, Direct 3D App Lounge, Drawing Room & Co-op
     private lateinit var appLoungeOverlay: AppLoungeOverlay
     private lateinit var drawingRoomOverlay: DrawingRoomOverlay
+    private lateinit var gameRoomOverlay: GameRoomOverlay
     private lateinit var fullscreenVideoOverlay: FullscreenVideoOverlay
     private lateinit var customRoomOverlay: CustomRoomManagerOverlay
     private lateinit var coopOverlay: CoopOverlay
@@ -356,6 +358,22 @@ class MainActivity : AppCompatActivity() {
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
 
+        // 6B. Full-Screen 3D Game Room Arcade Overlay (Solo vs AI & 2-Player Co-op Connect 4)
+        gameRoomOverlay = GameRoomOverlay(
+            context = this,
+            isCoopConnected = { ::coopManager.isInitialized && coopManager.isConnected },
+            isCoopHost = { ::coopManager.isInitialized && coopManager.role == CoopRole.HOST },
+            getPeerName = { if (::coopManager.isInitialized) coopManager.peerName else "Friend" },
+            onPlaySound = { ok -> if (::soundFx.isInitialized) soundFx.playLockBeep(ok) },
+            onEmitGameEvent = { ev -> if (::coopManager.isInitialized) coopManager.sendGameEvent(ev) },
+            onTableBitmapUpdated = { bmp -> glView.queueEvent { renderer.updateGameTableBitmap(bmp) } },
+            onClosed = {}
+        )
+        root.addView(
+            gameRoomOverlay,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+
         // 7. Full-Screen Pro Video Player Overlay (Cinema Room)
         fullscreenVideoOverlay = FullscreenVideoOverlay(
             activity = this,
@@ -399,6 +417,13 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     if (!voiceChat.isTalking) {
                         updateMicButtonVisual(txTalking = false, rxTalking = peerTalking)
+                    }
+                }
+            },
+            onRemoteGameEvent = { ev ->
+                runOnUiThread {
+                    if (::gameRoomOverlay.isInitialized) {
+                        gameRoomOverlay.applyRemoteGameEvent(ev)
                     }
                 }
             }
@@ -461,7 +486,10 @@ class MainActivity : AppCompatActivity() {
         initPlayers()
         updateRoomTabs(RoomType.LOBBY)
         // Push initial blank whiteboard canvas to 3D Drawing Room
-        glView.queueEvent { renderer.updateDrawingBoardBitmap(drawingRoomOverlay.exportWallBitmap()) }
+        glView.queueEvent {
+            renderer.updateDrawingBoardBitmap(drawingRoomOverlay.exportWallBitmap())
+            renderer.updateGameTableBitmap(gameRoomOverlay.exportTableBitmap())
+        }
         requestOrLoadMedia()
     }
 
@@ -517,6 +545,7 @@ class MainActivity : AppCompatActivity() {
                 when {
                     doorLockOverlay.visibility == View.VISIBLE -> doorLockOverlay.close()
                     coopOverlay.visibility == View.VISIBLE -> coopOverlay.close()
+                    gameRoomOverlay.visibility == View.VISIBLE -> gameRoomOverlay.close()
                     drawingRoomOverlay.visibility == View.VISIBLE -> drawingRoomOverlay.close()
                     appLoungeOverlay.handleBack() -> {}
                     isFullscreenVideo -> fullscreenVideoOverlay.close()
@@ -562,6 +591,7 @@ class MainActivity : AppCompatActivity() {
             if ((::avatarOverlay.isInitialized && avatarOverlay.visibility == View.VISIBLE) ||
                 (::doorLockOverlay.isInitialized && doorLockOverlay.visibility == View.VISIBLE) ||
                 coopOverlay.visibility == View.VISIBLE ||
+                (::gameRoomOverlay.isInitialized && gameRoomOverlay.visibility == View.VISIBLE) ||
                 drawingRoomOverlay.visibility == View.VISIBLE ||
                 appLoungeOverlay.isHtmlFullscreenActive() ||
                 (appLoungeOverlay.isDockedWatching && !appLoungeOverlay.isCursorModeActive) ||
@@ -804,7 +834,8 @@ class MainActivity : AppCompatActivity() {
         tabDocs = makeChipButton("Docs", 0x9911131C.toInt(), Color.WHITE).apply { setOnClickListener { teleportToMainRoom(RoomType.DOCUMENTS) } }
         tabApps = makeChipButton("Apps", 0x9911131C.toInt(), Color.parseColor("#6CEEFF")).apply { setOnClickListener { teleportToMainRoom(RoomType.APPS) } }
         tabDraw = makeChipButton("Draw", 0x9911131C.toInt(), Color.parseColor("#FF9E6D")).apply { setOnClickListener { teleportToMainRoom(RoomType.DRAWING) } }
-        for (tab in listOf(tabLobby, tabPhotos, tabVideos, tabAudio, tabDocs, tabApps, tabDraw)) {
+        tabGame = makeChipButton("Game", 0x9911131C.toInt(), Color.parseColor("#BFA4FF")).apply { setOnClickListener { teleportToMainRoom(RoomType.GAME) } }
+        for (tab in listOf(tabLobby, tabPhotos, tabVideos, tabAudio, tabDocs, tabApps, tabDraw, tabGame)) {
             dock.addView(tab, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(27)).apply {
                 marginStart = dp(2); marginEnd = dp(2)
             })
@@ -1249,6 +1280,11 @@ class MainActivity : AppCompatActivity() {
         if (room == RoomType.DRAWING) {
             closeMediaWindow()
             drawingRoomOverlay.open()
+            return
+        }
+        if (room == RoomType.GAME) {
+            closeMediaWindow()
+            gameRoomOverlay.open()
             return
         }
         if (mediaWindowOpen) closeMediaWindow() else openMediaWindow()
@@ -1740,6 +1776,7 @@ class MainActivity : AppCompatActivity() {
             TargetType.GATE_DOCUMENTS -> guardDoorToggle("MAIN_DOCUMENTS", "Documents Library") { renderer.toggleDocsGate() }
             TargetType.GATE_APPS -> guardDoorToggle("MAIN_APPS", "App Lounge") { renderer.toggleAppGate() }
             TargetType.GATE_DRAWING -> guardDoorToggle("MAIN_DRAWING", "Drawing Room") { renderer.toggleDrawGate() }
+            TargetType.GATE_GAME -> guardDoorToggle("MAIN_GAME", "Game Room") { renderer.toggleGameGate() }
             TargetType.CUSTOM_DOOR -> {
                 val folder = customFolders.firstOrNull { it.id == currentTarget.customFolderId }
                 if (folder != null) tryEnterCustomFolder(folder)
@@ -1748,6 +1785,8 @@ class MainActivity : AppCompatActivity() {
             TargetType.SOFA_SIT -> glView.queueEvent { renderer.sitOnSofa() }
             TargetType.APP_SOFA_SIT -> glView.queueEvent { renderer.sitOnAppLoungeSofa() }
             TargetType.CLASS_CHAIR_SIT -> glView.queueEvent { renderer.sitOnClassChair(currentTarget.index) }
+            TargetType.GAME_CHAIR_SIT -> glView.queueEvent { renderer.sitOnGameChair(currentTarget.index) }
+            TargetType.GAME_TABLE -> gameRoomOverlay.open()
             TargetType.SOFA_STAND -> glView.queueEvent { renderer.standUpFromSofa() }
             TargetType.PORTAL_APPS -> teleportToMainRoom(RoomType.APPS)
             TargetType.PORTAL_DRAWING -> teleportToMainRoom(RoomType.DRAWING)
@@ -1784,6 +1823,9 @@ class MainActivity : AppCompatActivity() {
             target.type == TargetType.GATE_APPS ||
             target.type == TargetType.GATE_DRAWING ||
             target.type == TargetType.DOOR_LOCKER ||
+            target.type == TargetType.GATE_GAME ||
+            target.type == TargetType.GAME_CHAIR_SIT ||
+            target.type == TargetType.GAME_TABLE ||
             target.type == TargetType.CLASS_CHAIR_SIT ||
             target.type == TargetType.SOFA_SIT ||
             target.type == TargetType.APP_SOFA_SIT ||
@@ -1819,17 +1861,17 @@ class MainActivity : AppCompatActivity() {
 
         updateRoomTabs(room)
         closeMediaWindow()
-        windowBtn.text = if (room == RoomType.DRAWING) "Draw" else "Window"
+        windowBtn.text = when (room) { RoomType.DRAWING -> "Draw"; RoomType.GAME -> "Play"; else -> "Window" }
         cinemaControls.visibility = if (isHudVisible && room == RoomType.VIDEOS) View.VISIBLE else View.GONE
         musicControls.visibility = if (isHudVisible && room == RoomType.AUDIO) View.VISIBLE else View.GONE
         updateCoopPrivacyLocks()
 
         // Only auto-pause if NOT a Co-op Guest synced to Host's live stream!
         if (!isCoopGuestLocked()) {
-            if (room == RoomType.PHOTOS || room == RoomType.AUDIO || room == RoomType.DOCUMENTS || room == RoomType.APPS || room == RoomType.DRAWING) {
+            if (room == RoomType.PHOTOS || room == RoomType.AUDIO || room == RoomType.DOCUMENTS || room == RoomType.APPS || room == RoomType.DRAWING || room == RoomType.GAME) {
                 if (cinemaPlayer?.isPlaying == true) cinemaPlayer?.pause()
             }
-            if (room == RoomType.PHOTOS || room == RoomType.VIDEOS || room == RoomType.DOCUMENTS || room == RoomType.APPS || room == RoomType.DRAWING) {
+            if (room == RoomType.PHOTOS || room == RoomType.VIDEOS || room == RoomType.DOCUMENTS || room == RoomType.APPS || room == RoomType.DRAWING || room == RoomType.GAME) {
                 if (musicPlayer?.isPlaying == true) musicPlayer?.pause()
             }
             if (room == RoomType.VIDEOS && renderer.getActiveVideoList().isNotEmpty() && cinemaPlayer?.playbackState == Player.STATE_IDLE) {
@@ -1866,6 +1908,7 @@ class MainActivity : AppCompatActivity() {
         styleTab(tabDocs, active == RoomType.DOCUMENTS)
         styleTab(tabApps, active == RoomType.APPS)
         styleTab(tabDraw, active == RoomType.DRAWING)
+        styleTab(tabGame, active == RoomType.GAME)
     }
 
     private fun updateFpsLabel() {

@@ -46,7 +46,7 @@ class MiniMapView(context: Context) : View(context) {
     // World bounds mapped onto radar: X in [-24..38], Z in [-18..24]
     private val minX = -24f
     private val maxX = 38f
-    private val minZ = -18f
+    private val minZ = -24f
     private val maxZ = 24f
 
     fun updatePositions(px: Float, pz: Float, yaw: Float, hasPeer: Boolean, rx: Float, rz: Float) {
@@ -105,6 +105,7 @@ class MiniMapView(context: Context) : View(context) {
         drawRoomRect(canvas, -3.7f, 6f, 3.7f, 21f, 0x551D4231, 0xAA7FD6A4.toInt(), "DOC", pad, w, h)
         drawRoomRect(canvas, 24f, -5.5f, 36f, 5.5f, 0x55103452, 0xAA6CEEFF.toInt(), "APP", pad, w, h)
         drawRoomRect(canvas, 24f, 12f, 36f, 22f, 0x554D2B1D, 0xAAFF9E6D.toInt(), "ART", pad, w, h)
+        drawRoomRect(canvas, 24f, -22f, 36f, -12f, 0x553A1E5A, 0xAA9D6BFF.toInt(), "ARC", pad, w, h)
 
         // Co-op Peer Dot
         if (peerConnected) {

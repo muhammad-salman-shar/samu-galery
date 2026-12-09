@@ -80,7 +80,8 @@ class CoopMultiplayerManager(
     private val onHostDiscovered: (List<DiscoveredHost>) -> Unit,
     private val onPeerProfileUpdated: (AvatarCustomization) -> Unit = {},
     private val onPeerEmoteReceived: (AvatarEmote) -> Unit = {},
-    private val onRemotePhotoReaction: (photoKey: String, author: String, emoji: String, note: String) -> Unit = { _, _, _, _ -> }
+    private val onRemotePhotoReaction: (photoKey: String, author: String, emoji: String, note: String) -> Unit = { _, _, _, _ -> },
+    private val onRemoteGameEvent: (JSONObject) -> Unit = {}
 ) {
 
     companion object {
@@ -381,6 +382,12 @@ class CoopMultiplayerManager(
         )
     }
 
+    fun sendGameEvent(eventObj: JSONObject) {
+        if (!isConnected || role == CoopRole.NONE) return
+        eventObj.put("t", "GAME")
+        sendJson(eventObj)
+    }
+
     fun sendPlayerPose(
         x: Float, y: Float, z: Float,
         yaw: Float, pitch: Float,
@@ -625,6 +632,9 @@ class CoopMultiplayerManager(
                             obj.optString("note", "")
                         )
                     }
+                }
+                "GAME" -> {
+                    onRemoteGameEvent(obj)
                 }
                 "PHOTOS" -> {
                     val arr = obj.optJSONArray("items") ?: return

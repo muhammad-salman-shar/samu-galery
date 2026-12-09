@@ -25,6 +25,7 @@ enum class RoomType(val title: String, val subtitle: String) {
     DOCUMENTS("Documents Library", "3D reading hall & file archive"),
     APPS("App Lounge", "3D Cyber screen for YouTube, TikTok & Web Apps"),
     DRAWING("Drawing Room", "Collaborative 3D whiteboard studio"),
+    GAME("Game Room", "3D Arcade Lounge · Neon Connect 4"),
     CUSTOM("Custom Room", "Your personal curated 3D wing")
 }
 
