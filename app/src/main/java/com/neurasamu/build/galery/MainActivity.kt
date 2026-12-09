@@ -419,13 +419,6 @@ class MainActivity : AppCompatActivity() {
                         updateMicButtonVisual(txTalking = false, rxTalking = peerTalking)
                     }
                 }
-            },
-            onRemoteGameEvent = { ev ->
-                runOnUiThread {
-                    if (::gameRoomOverlay.isInitialized) {
-                        gameRoomOverlay.applyRemoteGameEvent(ev)
-                    }
-                }
             }
         )
         syncDoorLockStatesToRenderer()
@@ -2298,6 +2291,13 @@ class MainActivity : AppCompatActivity() {
                         if (lightboxOverlay.visibility == View.VISIBLE && cur != null && photoNotesStore.keyFor(cur) == photoKey) {
                             refreshLightboxNotesDisplay(cur)
                         }
+                    }
+                }
+            },
+            onRemoteGameEvent = { ev ->
+                runOnUiThread {
+                    if (::gameRoomOverlay.isInitialized) {
+                        gameRoomOverlay.applyRemoteGameEvent(ev)
                     }
                 }
             }
