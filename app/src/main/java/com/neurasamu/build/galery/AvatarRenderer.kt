@@ -39,120 +39,177 @@ class AvatarRenderer {
         camX: Float,
         camZ: Float,
         nameplateTexId: Int,
-        chatBubbleTexId: Int = 0
+        chatBubbleTexId: Int = 0,
+        profile: AvatarCustomization = AvatarCustomization(),
+        emote: AvatarEmote = AvatarEmote.NONE,
+        emoteTimeSec: Float = 0f,
+        baseY: Float = 0f
     ) {
-        val accR = if (isHostPeer) 0.92f else 0.08f
-        val accG = if (isHostPeer) 0.74f else 0.90f
-        val accB = if (isHostPeer) 0.36f else 1.00f
+        val sk = AvatarCustomization.rgbFloats(profile.skinColor)
+        val hr = AvatarCustomization.rgbFloats(profile.hairColor)
+        val jk = AvatarCustomization.rgbFloats(profile.jacketColor)
+        val pt = AvatarCustomization.rgbFloats(profile.pantsColor)
+        val ac = AvatarCustomization.rgbFloats(profile.accentColor)
 
-        val skinR = 0.85f; val skinG = 0.67f; val skinB = 0.54f
-        val hairR = 0.10f; val hairG = 0.11f; val hairB = 0.14f
-        val coatR = if (isHostPeer) 0.15f else 0.11f
-        val coatG = if (isHostPeer) 0.16f else 0.15f
-        val coatB = if (isHostPeer) 0.22f else 0.25f
-        val shirtR = 0.88f; val shirtG = 0.88f; val shirtB = 0.92f
-        val pantR = 0.10f; val pantG = 0.11f; val pantB = 0.15f
+        val skinR = sk[0]; val skinG = sk[1]; val skinB = sk[2]
+        val hairR = hr[0]; val hairG = hr[1]; val hairB = hr[2]
+        val coatR = jk[0]; val coatG = jk[1]; val coatB = jk[2]
+        val pantR = pt[0]; val pantG = pt[1]; val pantB = pt[2]
+        val accR = ac[0]; val accG = ac[1]; val accB = ac[2]
+
+        val shirtR = 0.90f; val shirtG = 0.90f; val shirtB = 0.93f
         val shoeR = 0.92f; val shoeG = 0.92f; val shoeB = 0.95f
 
         val yawDeg = Math.toDegrees(yawRad.toDouble()).toFloat()
         val pitchDeg = Math.toDegrees(pitchRad.toDouble()).toFloat().coerceIn(-42f, 42f)
 
-        val bodyYawDeg = if (isSeated) yawDeg else yawDeg
-        val headRelYawDeg = 0f
-
         val stride = if (!isSeated && isMoving) sin(walkPhase) else 0f
-        val bounce = if (!isSeated && isMoving) abs(sin(walkPhase)) * 0.032f else 0f
-        val hipY = if (isSeated) 0.63f else (0.90f + bounce)
+        var bounce = if (!isSeated && isMoving) abs(sin(walkPhase)) * 0.032f else 0f
+        var torsoRollZ = 0f
+        var headTiltZ = 0f
 
-        Matrix.setIdentityM(rootMat, 0)
-        Matrix.translateM(rootMat, 0, x, hipY, z)
-        Matrix.rotateM(rootMat, 0, bodyYawDeg, 0f, 1f, 0f)
+        // Compute expressive joint targets for Emotes + Walk + Sit
+        var leftHipRotX: Float
+        var rightHipRotX: Float
+        var leftKneeRotX: Float
+        var rightKneeRotX: Float
+        var lShoulderX: Float
+        var rShoulderX: Float
+        var lElbowX: Float
+        var rElbowX: Float
+        var lRollZ = if (isSeated) -6f else -5f
+        var rRollZ = if (isSeated) 6f else 5f
 
-        // 1. PELVIS & BELT (smooth natural hip curve)
-        drawScaled(sphere, shader, vpMatrix, rootMat, 0f, 0.01f, 0f, 0.33f, 0.19f, 0.22f, pantR, pantG, pantB, 0.04f, 0.25f)
-        drawScaled(cylY, shader, vpMatrix, rootMat, 0f, 0.075f, 0f, 0.31f, 0.045f, 0.21f, 0.08f, 0.08f, 0.10f, 0.05f, 0.5f)
-        drawScaled(unitBox, shader, vpMatrix, rootMat, 0f, 0.075f, -0.108f, 0.065f, 0.048f, 0.02f, accR, accG, accB, 0.55f, 0.9f)
-
-        // 2. ARTICULATED LEGS
-        val leftHipRotX: Float
-        val rightHipRotX: Float
-        val leftKneeRotX: Float
-        val rightKneeRotX: Float
         if (isSeated) {
-            leftHipRotX = 86f
-            rightHipRotX = 86f
-            leftKneeRotX = -92f
-            rightKneeRotX = -92f
+            leftHipRotX = 86f; rightHipRotX = 86f
+            leftKneeRotX = -92f; rightKneeRotX = -92f
+            lShoulderX = 28f; rShoulderX = 28f
+            lElbowX = 56f; rElbowX = 56f
         } else {
             leftHipRotX = stride * 28f
             rightHipRotX = -stride * 28f
             leftKneeRotX = -max(0f, -stride) * 26f
             rightKneeRotX = -max(0f, stride) * 26f
-        }
-        drawLeg(shader, vpMatrix, cylY, sphere, -0.095f, leftHipRotX, leftKneeRotX, pantR, pantG, pantB, shoeR, shoeG, shoeB, accR, accG, accB)
-        drawLeg(shader, vpMatrix, cylY, sphere, 0.095f, rightHipRotX, rightKneeRotX, pantR, pantG, pantB, shoeR, shoeG, shoeB, accR, accG, accB)
-
-        // 3. SCULPTED ATHLETIC TORSO (no harsh sharp corners)
-        System.arraycopy(rootMat, 0, torsoMat, 0, 16)
-        if (isSeated) Matrix.rotateM(torsoMat, 0, -7f, 1f, 0f, 0f)
-
-        // Lower waist + upper chest + rounded trapezius shoulder dome
-        drawScaled(cylY, shader, vpMatrix, torsoMat, 0f, 0.18f, 0f, 0.29f, 0.22f, 0.20f, coatR * 0.94f, coatG * 0.94f, coatB * 0.96f, 0.05f, 0.30f)
-        drawScaled(cylY, shader, vpMatrix, torsoMat, 0f, 0.36f, 0f, 0.36f, 0.24f, 0.22f, coatR, coatG, coatB, 0.06f, 0.35f)
-        drawScaled(sphere, shader, vpMatrix, torsoMat, 0f, 0.46f, 0f, 0.39f, 0.16f, 0.23f, coatR, coatG, coatB, 0.06f, 0.35f)
-        // Inner shirt V-stripe + glowing lapel accent
-        drawScaled(unitBox, shader, vpMatrix, torsoMat, 0f, 0.32f, -0.106f, 0.085f, 0.34f, 0.02f, shirtR, shirtG, shirtB, 0.08f, 0.2f)
-        drawScaled(unitBox, shader, vpMatrix, torsoMat, 0f, 0.32f, -0.114f, 0.026f, 0.32f, 0.015f, accR, accG, accB, 0.72f, 0.85f)
-        drawScaled(cylY, shader, vpMatrix, torsoMat, 0f, 0.505f, 0f, 0.16f, 0.05f, 0.16f, accR, accG, accB, 0.45f, 0.8f)
-
-        // 4. ARTICULATED ARMS (tucked naturally into shoulders)
-        val lShoulderX: Float
-        val rShoulderX: Float
-        val lElbowX: Float
-        val rElbowX: Float
-        if (isSeated) {
-            lShoulderX = 28f; rShoulderX = 28f
-            lElbowX = 56f; rElbowX = 56f
-        } else {
             lShoulderX = -stride * 22f; rShoulderX = stride * 22f
             lElbowX = 14f + max(0f, -stride) * 16f
             rElbowX = 14f + max(0f, stride) * 16f
         }
-        drawArm(shader, vpMatrix, cylY, sphere, -0.205f, lShoulderX, lElbowX, if (isSeated) -6f else -5f, coatR, coatG, coatB, skinR, skinG, skinB, accR, accG, accB)
-        drawArm(shader, vpMatrix, cylY, sphere, 0.205f, rShoulderX, rElbowX, if (isSeated) 6f else 5f, coatR, coatG, coatB, skinR, skinG, skinB, accR, accG, accB)
 
-        // 5. SEAMLESS NECK & WELL-PROPORTIONED HEAD
+        // Apply active Emote animation overlay
+        when (emote) {
+            AvatarEmote.WAVE -> {
+                rShoulderX = 148f
+                rRollZ = 24f + sin(emoteTimeSec * 11f) * 18f
+                rElbowX = 22f + sin(emoteTimeSec * 11f) * 14f
+                headTiltZ = -8f
+            }
+            AvatarEmote.DANCE -> {
+                val beat = sin(emoteTimeSec * 7.5f)
+                val beat2 = sin(emoteTimeSec * 15f)
+                if (!isSeated) {
+                    bounce += abs(beat) * 0.085f
+                    leftHipRotX = beat * 24f
+                    rightHipRotX = -beat * 24f
+                    leftKneeRotX = -abs(beat) * 22f
+                    rightKneeRotX = -abs(beat) * 22f
+                }
+                torsoRollZ = beat * 11f
+                headTiltZ = -beat * 8f
+                lShoulderX = 78f + beat * 46f
+                rShoulderX = 78f - beat * 46f
+                lElbowX = 58f + beat2 * 20f
+                rElbowX = 58f - beat2 * 20f
+                lRollZ = -22f; rRollZ = 22f
+            }
+            AvatarEmote.CLAP -> {
+                val clap = sin(emoteTimeSec * 14f)
+                lShoulderX = 54f; rShoulderX = 54f
+                lElbowX = 64f; rElbowX = 64f
+                lRollZ = 18f + clap * 14f
+                rRollZ = -18f - clap * 14f
+                bounce += max(0f, clap) * 0.018f
+            }
+            AvatarEmote.CHEER -> {
+                val pump = sin(emoteTimeSec * 10f)
+                lShoulderX = 154f + pump * 12f
+                rShoulderX = 154f - pump * 12f
+                lElbowX = 16f; rElbowX = 16f
+                lRollZ = -22f; rRollZ = 22f
+                if (!isSeated) bounce += abs(pump) * 0.065f
+            }
+            AvatarEmote.JUMP -> {
+                if (!isSeated) {
+                    val arc = abs(sin(emoteTimeSec * 5.8f))
+                    bounce += arc * 0.42f
+                    leftHipRotX = arc * 26f; rightHipRotX = arc * 26f
+                    leftKneeRotX = -arc * 42f; rightKneeRotX = -arc * 42f
+                }
+                lShoulderX = 128f; rShoulderX = 128f
+                lRollZ = -26f; rRollZ = 26f
+                lElbowX = 20f; rElbowX = 20f
+            }
+            AvatarEmote.NONE -> {}
+        }
+
+        val hipY = baseY + (if (isSeated) 0.63f else (0.90f + bounce))
+
+        Matrix.setIdentityM(rootMat, 0)
+        Matrix.translateM(rootMat, 0, x, hipY, z)
+        Matrix.rotateM(rootMat, 0, yawDeg, 0f, 1f, 0f)
+
+        // 1. PELVIS & BELT
+        drawScaled(sphere, shader, vpMatrix, rootMat, 0f, 0.01f, 0f, 0.33f, 0.19f, 0.22f, pantR, pantG, pantB, 0.04f, 0.25f)
+        drawScaled(cylY, shader, vpMatrix, rootMat, 0f, 0.075f, 0f, 0.31f, 0.045f, 0.21f, 0.08f, 0.08f, 0.10f, 0.05f, 0.5f)
+        drawScaled(unitBox, shader, vpMatrix, rootMat, 0f, 0.075f, -0.108f, 0.065f, 0.048f, 0.02f, accR, accG, accB, 0.55f, 0.9f)
+
+        // 2. ARTICULATED LEGS
+        drawLeg(shader, vpMatrix, cylY, sphere, -0.095f, leftHipRotX, leftKneeRotX, pantR, pantG, pantB, shoeR, shoeG, shoeB, accR, accG, accB)
+        drawLeg(shader, vpMatrix, cylY, sphere, 0.095f, rightHipRotX, rightKneeRotX, pantR, pantG, pantB, shoeR, shoeG, shoeB, accR, accG, accB)
+
+        // 3. SCULPTED ATHLETIC TORSO
+        System.arraycopy(rootMat, 0, torsoMat, 0, 16)
+        if (isSeated) Matrix.rotateM(torsoMat, 0, -7f, 1f, 0f, 0f)
+        if (torsoRollZ != 0f) Matrix.rotateM(torsoMat, 0, torsoRollZ, 0f, 0f, 1f)
+
+        drawScaled(cylY, shader, vpMatrix, torsoMat, 0f, 0.18f, 0f, 0.29f, 0.22f, 0.20f, coatR * 0.94f, coatG * 0.94f, coatB * 0.96f, 0.05f, 0.30f)
+        drawScaled(cylY, shader, vpMatrix, torsoMat, 0f, 0.36f, 0f, 0.36f, 0.24f, 0.22f, coatR, coatG, coatB, 0.06f, 0.35f)
+        drawScaled(sphere, shader, vpMatrix, torsoMat, 0f, 0.46f, 0f, 0.39f, 0.16f, 0.23f, coatR, coatG, coatB, 0.06f, 0.35f)
+        drawScaled(unitBox, shader, vpMatrix, torsoMat, 0f, 0.32f, -0.106f, 0.085f, 0.34f, 0.02f, shirtR, shirtG, shirtB, 0.08f, 0.2f)
+        drawScaled(unitBox, shader, vpMatrix, torsoMat, 0f, 0.32f, -0.114f, 0.026f, 0.32f, 0.015f, accR, accG, accB, 0.72f, 0.85f)
+        drawScaled(cylY, shader, vpMatrix, torsoMat, 0f, 0.505f, 0f, 0.16f, 0.05f, 0.16f, accR, accG, accB, 0.45f, 0.8f)
+
+        // 4. ARTICULATED ARMS
+        drawArm(shader, vpMatrix, cylY, sphere, -0.205f, lShoulderX, lElbowX, lRollZ, coatR, coatG, coatB, skinR, skinG, skinB, accR, accG, accB)
+        drawArm(shader, vpMatrix, cylY, sphere, 0.205f, rShoulderX, rElbowX, rRollZ, coatR, coatG, coatB, skinR, skinG, skinB, accR, accG, accB)
+
+        // 5. SEAMLESS NECK & HEAD
         drawScaled(cylY, shader, vpMatrix, torsoMat, 0f, 0.555f, 0f, 0.105f, 0.13f, 0.105f, skinR * 0.94f, skinG * 0.94f, skinB * 0.94f, 0.04f, 0.2f)
 
         System.arraycopy(torsoMat, 0, headMat, 0, 16)
         Matrix.translateM(headMat, 0, 0f, 0.675f, 0f)
-        Matrix.rotateM(headMat, 0, headRelYawDeg, 0f, 1f, 0f)
         Matrix.rotateM(headMat, 0, pitchDeg, 1f, 0f, 0f)
+        if (headTiltZ != 0f) Matrix.rotateM(headMat, 0, headTiltZ, 0f, 0f, 1f)
 
-        // Smooth sculpted oval head + ears
         drawScaled(sphere, shader, vpMatrix, headMat, 0f, 0f, 0f, 0.215f, 0.255f, 0.225f, skinR, skinG, skinB, 0.05f, 0.25f)
         drawScaled(sphere, shader, vpMatrix, headMat, -0.108f, -0.005f, 0.005f, 0.042f, 0.068f, 0.045f, skinR * 0.95f, skinG * 0.95f, skinB * 0.95f, 0.04f, 0.2f)
         drawScaled(sphere, shader, vpMatrix, headMat, 0.108f, -0.005f, 0.005f, 0.042f, 0.068f, 0.045f, skinR * 0.95f, skinG * 0.95f, skinB * 0.95f, 0.04f, 0.2f)
 
-        // Full styled hair crown covering top & back cleanly (no bald patch!)
         drawScaled(sphere, shader, vpMatrix, headMat, 0f, 0.048f, 0.015f, 0.232f, 0.205f, 0.235f, hairR, hairG, hairB, 0.05f, 0.35f)
         drawScaled(sphere, shader, vpMatrix, headMat, 0f, 0.012f, 0.048f, 0.215f, 0.185f, 0.185f, hairR, hairG, hairB, 0.05f, 0.35f)
-        // Front styled fringe sweep
         drawScaled(sphere, shader, vpMatrix, headMat, 0f, 0.088f, -0.045f, 0.185f, 0.095f, 0.135f, hairR, hairG, hairB, 0.05f, 0.35f)
 
-        // Clean futuristic sunglasses/visor + subtle glowing eyes on front (-Z)
         drawScaled(unitBox, shader, vpMatrix, headMat, 0f, 0.012f, -0.106f, 0.152f, 0.046f, 0.028f, 0.06f, 0.07f, 0.11f, 0.14f, 0.95f)
         drawScaled(sphere, shader, vpMatrix, headMat, -0.040f, 0.012f, -0.118f, 0.026f, 0.022f, 0.016f, accR, accG, accB, 0.95f, 0.9f)
         drawScaled(sphere, shader, vpMatrix, headMat, 0.040f, 0.012f, -0.118f, 0.026f, 0.022f, 0.016f, accR, accG, accB, 0.95f, 0.9f)
 
-        // 6. ALPHA-BLENDED FLOATING NAMEPLATE + LIVE CHAT SPEECH BUBBLE ABOVE HEAD
+        // 6. ALPHA-BLENDED FLOATING NAMEPLATE + LIVE CHAT SPEECH BUBBLE
         if (nameplateTexId != 0 || chatBubbleTexId != 0) {
             val toCamYaw = Math.toDegrees(atan2((camX - x).toDouble(), (camZ - z).toDouble())).toFloat()
             GLES20.glEnable(GLES20.GL_BLEND)
             GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
             GLES20.glDepthMask(false)
 
-            val tagY = if (isSeated) 1.62f else (1.96f + bounce)
+            val tagY = baseY + (if (isSeated) 1.62f else (1.96f + bounce))
             if (nameplateTexId != 0) {
                 Matrix.setIdentityM(partMat, 0)
                 Matrix.translateM(partMat, 0, x, tagY, z)

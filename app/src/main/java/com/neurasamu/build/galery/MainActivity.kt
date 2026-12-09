@@ -64,6 +64,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fpsBtn: TextView
     private lateinit var dayBtn: TextView
     private lateinit var coopBtn: TextView
+    private lateinit var emoteBtn: TextView
     private lateinit var chatBtn: TextView
     private lateinit var createRoomBtn: TextView
     private lateinit var windowBtn: TextView
@@ -124,6 +125,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var customRoomOverlay: CustomRoomManagerOverlay
     private lateinit var coopOverlay: CoopOverlay
     private lateinit var coopManager: CoopMultiplayerManager
+    private lateinit var avatarOverlay: AvatarCustomizationOverlay
+    private lateinit var soundFx: SoundEffectsManager
+    private var localAvatarProfile = AvatarCustomization()
 
     private var isFullscreenVideo = false
     private var currentVideoW = 1920
@@ -356,6 +360,47 @@ class MainActivity : AppCompatActivity() {
         // 8. Bulletproof 2-Player Co-op Engine & Overlay
         initCoopMultiplayer(root)
 
+        // 9. Door SFX + 3D Avatar Customization Start Screen
+        soundFx = SoundEffectsManager()
+        localAvatarProfile = AvatarCustomization.load(this)
+        renderer.setLocalAvatarProfile(localAvatarProfile)
+        coopManager.localAvatarProfile = localAvatarProfile
+        renderer.onDoorSound = { isOpen ->
+            if (isOpen) soundFx.playDoorOpen() else soundFx.playDoorClose()
+        }
+
+        avatarOverlay = AvatarCustomizationOverlay(
+            context = this,
+            initialProfile = localAvatarProfile,
+            onProfileChanged = { prof ->
+                localAvatarProfile = prof
+                renderer.setLocalAvatarProfile(prof)
+                coopManager.sendAvatarProfile(prof)
+            },
+            onPreviewEmote = { em ->
+                soundFx.playEmotePop()
+                renderer.triggerLocalEmote(em)
+            },
+            onRotateAvatar = { dx ->
+                renderer.rotateWardrobeAvatar(dx)
+            },
+            onStartGallery = { prof ->
+                localAvatarProfile = prof
+                renderer.setLocalAvatarProfile(prof)
+                coopManager.sendAvatarProfile(prof)
+                topHudWrapper.visibility = if (isHudVisible) View.VISIBLE else View.GONE
+                crosshairRing.visibility = if (isHudVisible) View.VISIBLE else View.GONE
+                glView.queueEvent { renderer.startFromWardrobe() }
+            }
+        )
+        root.addView(
+            avatarOverlay,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        // Start directly in the 3D Avatar Studio with clean screen until START is tapped!
+        topHudWrapper.visibility = View.GONE
+        crosshairRing.visibility = View.GONE
+
         setContentView(root)
         setupBackNavigation()
         initPlayers()
@@ -458,7 +503,8 @@ class MainActivity : AppCompatActivity() {
     private fun setupMultiTouchControls(view: View) {
         val joyMaxRadius = dp(58).toFloat()
         view.setOnTouchListener { v, event ->
-            if (coopOverlay.visibility == View.VISIBLE ||
+            if ((::avatarOverlay.isInitialized && avatarOverlay.visibility == View.VISIBLE) ||
+                coopOverlay.visibility == View.VISIBLE ||
                 drawingRoomOverlay.visibility == View.VISIBLE ||
                 appLoungeOverlay.isHtmlFullscreenActive() ||
                 (appLoungeOverlay.isDockedWatching && !appLoungeOverlay.isCursorModeActive) ||
@@ -644,6 +690,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
         topBar.addView(coopBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply { marginEnd = dp(4) })
+
+        emoteBtn = makeChipButton("Emote", 0xAA2B2244.toInt(), Color.parseColor("#FFE082")).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setOnClickListener { promptEmoteOrAvatar() }
+        }
+        topBar.addView(emoteBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply { marginEnd = dp(4) })
 
         chatBtn = makeChipButton("Chat", 0xAA2D2248.toInt(), Color.parseColor("#FFD6F5")).apply {
             visibility = View.GONE
@@ -2026,6 +2078,15 @@ class MainActivity : AppCompatActivity() {
             },
             onHostDiscovered = { hosts ->
                 runOnUiThread { coopOverlay.renderDiscoveredHosts(hosts) }
+            },
+            onPeerProfileUpdated = { prof ->
+                renderer.setPeerAvatarProfile(prof)
+            },
+            onPeerEmoteReceived = { em ->
+                runOnUiThread {
+                    soundFx.playEmotePop()
+                    renderer.triggerPeerEmote(em)
+                }
             }
         )
 
@@ -2281,8 +2342,32 @@ class MainActivity : AppCompatActivity() {
         lightboxBitmap?.recycle()
         lightboxBitmap = null
         thumbCache.evictAll()
+        if (::soundFx.isInitialized) soundFx.release()
         if (::coopManager.isInitialized) coopManager.release()
         appLoungeOverlay.release()
         renderer.release()
+    }
+
+    private fun promptEmoteOrAvatar() {
+        val emotes = listOf(AvatarEmote.WAVE, AvatarEmote.DANCE, AvatarEmote.CLAP, AvatarEmote.CHEER, AvatarEmote.JUMP)
+        val labels = (emotes.map { "${it.icon}  ${it.label}" } + "🎨  Customize My Avatar").toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Emotes & Avatar")
+            .setItems(labels) { _, which ->
+                if (which < emotes.size) {
+                    val em = emotes[which]
+                    soundFx.playEmotePop()
+                    renderer.triggerLocalEmote(em)
+                    if (::coopManager.isInitialized) coopManager.sendEmote(em)
+                } else {
+                    closeMediaWindow()
+                    topHudWrapper.visibility = View.GONE
+                    crosshairRing.visibility = View.GONE
+                    avatarOverlay.visibility = View.VISIBLE
+                    glView.queueEvent { renderer.openWardrobeMode() }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 }

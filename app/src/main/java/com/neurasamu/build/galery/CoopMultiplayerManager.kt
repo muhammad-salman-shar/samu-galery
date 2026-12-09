@@ -77,7 +77,9 @@ class CoopMultiplayerManager(
     private val onRemoteHostPhotosReceived: (List<RemotePhotoMeta>) -> Unit,
     private val onRemoteChatReceived: (senderName: String, message: String) -> Unit,
     private val onRemoteDrawEvent: (JSONObject) -> Unit,
-    private val onHostDiscovered: (List<DiscoveredHost>) -> Unit
+    private val onHostDiscovered: (List<DiscoveredHost>) -> Unit,
+    private val onPeerProfileUpdated: (AvatarCustomization) -> Unit = {},
+    private val onPeerEmoteReceived: (AvatarEmote) -> Unit = {}
 ) {
 
     companion object {
@@ -91,6 +93,7 @@ class CoopMultiplayerManager(
     @Volatile var isConnected: Boolean = false
         private set
     @Volatile var localPlayerName: String = (Build.MODEL ?: "Player").take(14)
+    @Volatile var localAvatarProfile: AvatarCustomization = AvatarCustomization()
     @Volatile var peerName: String = "Friend"
         private set
     @Volatile var hostIpAddress: String = ""
@@ -276,7 +279,7 @@ class CoopMultiplayerManager(
                 sock.tcpNoDelay = true
                 sock.keepAlive = true
                 attachActiveSocket(sock)
-                sendJson(JSONObject().put("t", "HELLO").put("name", localPlayerName))
+                sendJson(JSONObject().put("t", "HELLO").put("name", localPlayerName).put("avatar", localAvatarProfile.toJson()))
                 // Kick off RTT latency probe so audio/video stays tightly synced
                 ioPool.execute { runPingLoop() }
                 readSocketLoop(sock)
@@ -349,6 +352,17 @@ class CoopMultiplayerManager(
         if (!isConnected || role == CoopRole.NONE) return
         eventObj.put("t", "DRAW")
         sendJson(eventObj)
+    }
+
+    fun sendAvatarProfile(profile: AvatarCustomization) {
+        localAvatarProfile = profile
+        if (!isConnected || role == CoopRole.NONE) return
+        sendJson(JSONObject().put("t", "AVATAR").put("avatar", profile.toJson()))
+    }
+
+    fun sendEmote(emote: AvatarEmote) {
+        if (!isConnected || role == CoopRole.NONE) return
+        sendJson(JSONObject().put("t", "EMOTE").put("em", emote.name))
     }
 
     fun sendPlayerPose(
@@ -452,7 +466,7 @@ class CoopMultiplayerManager(
                 client.keepAlive = true
                 try { activeSocket?.close() } catch (_: Throwable) {}
                 attachActiveSocket(client)
-                sendJson(JSONObject().put("t", "HELLO").put("name", localPlayerName))
+                sendJson(JSONObject().put("t", "HELLO").put("name", localPlayerName).put("avatar", localAvatarProfile.toJson()))
                 ioPool.execute { readSocketLoop(client) }
             }
         } catch (_: Throwable) {
@@ -497,6 +511,7 @@ class CoopMultiplayerManager(
             when (obj.optString("t")) {
                 "HELLO" -> {
                     peerName = obj.optString("name", "Friend").take(14)
+                    obj.optJSONObject("avatar")?.let { onPeerProfileUpdated(AvatarCustomization.fromJson(it)) }
                     onStatusChanged(role, true, "Co-op with $peerName")
                     // Once Guest says HELLO, Host reliably pushes Photos + Active Video + Active Audio!
                     if (role == CoopRole.HOST) {
@@ -575,6 +590,13 @@ class CoopMultiplayerManager(
                 }
                 "DRAW" -> {
                     onRemoteDrawEvent(obj)
+                }
+                "AVATAR" -> {
+                    obj.optJSONObject("avatar")?.let { onPeerProfileUpdated(AvatarCustomization.fromJson(it)) }
+                }
+                "EMOTE" -> {
+                    val em = AvatarEmote.fromName(obj.optString("em", "NONE"))
+                    if (em != AvatarEmote.NONE) onPeerEmoteReceived(em)
                 }
                 "PHOTOS" -> {
                     val arr = obj.optJSONArray("items") ?: return

@@ -15,6 +15,8 @@ import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
 import android.opengl.Matrix
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import android.view.Surface
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
@@ -138,6 +140,37 @@ class GalleryRenderer(
 
     // 2-Player Co-op Humanoid Avatar & Sync
     private val avatarRenderer = AvatarRenderer()
+    var onDoorSound: ((isOpen: Boolean) -> Unit)? = null
+
+    // 3D Avatar Customization Start Stage & Cinematic Drop-In
+    @Volatile var isWardrobeMode = true
+        private set
+    private var wardrobeAvatarYaw = 0f
+    private var dropAnimActive = false
+    private var dropAnimProgress = 1f
+
+    // Local & Peer Avatar Customization + Live Emotes
+    @Volatile private var localAvatarProfile = AvatarCustomization()
+    @Volatile private var peerAvatarProfile = AvatarCustomization()
+    @Volatile private var localEmote = AvatarEmote.NONE
+    @Volatile private var localEmoteStartMs = 0L
+    @Volatile private var localEmoteEndMs = 0L
+    @Volatile private var peerEmote = AvatarEmote.NONE
+    @Volatile private var peerEmoteStartMs = 0L
+    @Volatile private var peerEmoteEndMs = 0L
+    private var emoteCamBlend = 0f
+
+    // Cinema Real-Time Dynamic Ambilight (tiny 8x8 GPU FBO sampler!)
+    private var ambiFboId = 0
+    private var ambiTexId = 0
+    private val ambiIdentityMvp = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+    private val ambiPixelBuf: ByteBuffer = ByteBuffer.allocateDirect(8 * 8 * 4).order(ByteOrder.nativeOrder())
+    private var targetAmbiR = 0.45f
+    private var targetAmbiG = 0.60f
+    private var targetAmbiB = 0.95f
+    private var ambiR = 0.45f
+    private var ambiG = 0.60f
+    private var ambiB = 0.95f
     var onLocalPoseChanged: ((x: Float, y: Float, z: Float, yaw: Float, pitch: Float, room: RoomType, seated: Boolean, moving: Boolean) -> Unit)? = null
     var onLocalDoorToggled: ((doorName: String, isOpen: Boolean) -> Unit)? = null
     @Volatile private var coopRole: CoopRole = CoopRole.NONE
@@ -435,30 +468,37 @@ class GalleryRenderer(
 
     fun toggleCinemaGate() {
         cinemaDoorWantedOpen = !cinemaDoorWantedOpen
+        onDoorSound?.invoke(cinemaDoorWantedOpen)
         onLocalDoorToggled?.invoke("CINEMA", cinemaDoorWantedOpen)
     }
     fun togglePhotosGate() {
         photosDoorWantedOpen = !photosDoorWantedOpen
+        onDoorSound?.invoke(photosDoorWantedOpen)
         onLocalDoorToggled?.invoke("PHOTOS", photosDoorWantedOpen)
     }
     fun toggleAudioGate() {
         audioDoorWantedOpen = !audioDoorWantedOpen
+        onDoorSound?.invoke(audioDoorWantedOpen)
         onLocalDoorToggled?.invoke("AUDIO", audioDoorWantedOpen)
     }
     fun toggleDocsGate() {
         docsDoorWantedOpen = !docsDoorWantedOpen
+        onDoorSound?.invoke(docsDoorWantedOpen)
         onLocalDoorToggled?.invoke("DOCS", docsDoorWantedOpen)
     }
     fun toggleAppGate() {
         appDoorWantedOpen = !appDoorWantedOpen
+        onDoorSound?.invoke(appDoorWantedOpen)
         onLocalDoorToggled?.invoke("APPS", appDoorWantedOpen)
     }
     fun toggleDrawGate() {
         drawDoorWantedOpen = !drawDoorWantedOpen
+        onDoorSound?.invoke(drawDoorWantedOpen)
         onLocalDoorToggled?.invoke("DRAWING", drawDoorWantedOpen)
     }
 
     fun applyRemoteDoorState(doorName: String, isOpen: Boolean) {
+        onDoorSound?.invoke(isOpen)
         when (doorName) {
             "CINEMA" -> cinemaDoorWantedOpen = isOpen
             "PHOTOS" -> photosDoorWantedOpen = isOpen
@@ -467,6 +507,56 @@ class GalleryRenderer(
             "APPS" -> appDoorWantedOpen = isOpen
             "DRAWING" -> drawDoorWantedOpen = isOpen
         }
+    }
+
+    fun setLocalAvatarProfile(profile: AvatarCustomization) {
+        localAvatarProfile = profile
+    }
+
+    fun setPeerAvatarProfile(profile: AvatarCustomization) {
+        peerAvatarProfile = profile
+    }
+
+    fun rotateWardrobeAvatar(dx: Float) {
+        wardrobeAvatarYaw += dx * 0.011f
+    }
+
+    fun openWardrobeMode() {
+        isSeated = false
+        seatedInAppLounge = false
+        seatedChairIndex = -1
+        velX = 0f; velZ = 0f
+        camX = 0f; camZ = 2.6f
+        camYaw = 0f; camPitch = 0f
+        wardrobeAvatarYaw = 0f
+        dropAnimActive = false
+        dropAnimProgress = 0f
+        isWardrobeMode = true
+        currentRoom = RoomType.LOBBY
+    }
+
+    fun startFromWardrobe() {
+        if (!isWardrobeMode) return
+        isWardrobeMode = false
+        dropAnimActive = true
+        dropAnimProgress = 0f
+        camX = 0f; camZ = 2.6f
+        camYaw = 0f; camPitch = 0f
+        velX = 0f; velZ = 0f
+    }
+
+    fun triggerLocalEmote(emote: AvatarEmote) {
+        val now = System.currentTimeMillis()
+        localEmote = emote
+        localEmoteStartMs = now
+        localEmoteEndMs = now + emote.durationMs
+    }
+
+    fun triggerPeerEmote(emote: AvatarEmote) {
+        val now = System.currentTimeMillis()
+        peerEmote = emote
+        peerEmoteStartMs = now
+        peerEmoteEndMs = now + emote.durationMs
     }
 
     fun setCoopState(role: CoopRole) {
@@ -680,6 +770,7 @@ class GalleryRenderer(
         peerChatRenderedKey = "" 
 
         setupVideoSurfaceTexture()
+        setupAmbilightFbo()
         loadedTextures.clear()
         textureAspects.clear()
         doorSignTextures.clear()
@@ -721,8 +812,18 @@ class GalleryRenderer(
             try {
                 videoSurfaceTexture?.updateTexImage()
                 videoSurfaceTexture?.getTransformMatrix(videoTexMatrix)
+                if (videoPlaying && currentRoom == RoomType.VIDEOS && (frameCounter % 5L == 0L)) {
+                    sampleCinemaAmbilight()
+                }
             } catch (_: Throwable) {}
         }
+        val ambiLerp = min(1f, dt * 5.5f)
+        if (!videoPlaying) {
+            targetAmbiR = 0.45f; targetAmbiG = 0.58f; targetAmbiB = 0.92f
+        }
+        ambiR += (targetAmbiR - ambiR) * ambiLerp
+        ambiG += (targetAmbiG - ambiG) * ambiLerp
+        ambiB += (targetAmbiB - ambiB) * ambiLerp
 
         processPendingTextureUpload()
         processPendingAppScreenUpload()
@@ -735,14 +836,68 @@ class GalleryRenderer(
             updateSpatialAudio()
         }
 
-        val bob = if (!isSeated && headBobEnabled) {
+        val nowMs = System.currentTimeMillis()
+        if (localEmote != AvatarEmote.NONE && nowMs > localEmoteEndMs) {
+            localEmote = AvatarEmote.NONE
+        }
+        if (peerEmote != AvatarEmote.NONE && nowMs > peerEmoteEndMs) {
+            peerEmote = AvatarEmote.NONE
+        }
+        if (dropAnimActive) {
+            dropAnimProgress = (dropAnimProgress + dt * 1.15f).coerceIn(0f, 1f)
+            if (dropAnimProgress >= 1f) dropAnimActive = false
+        }
+        val wantEmoteCam = (!isWardrobeMode && !dropAnimActive && localEmote != AvatarEmote.NONE)
+        emoteCamBlend += ((if (wantEmoteCam) 1f else 0f) - emoteCamBlend) * min(1f, dt * 7f)
+
+        val bob = if (!isSeated && !isWardrobeMode && headBobEnabled) {
             sin(bobPhase) * 0.030f * min(1f, hypot(velX, velZ) / 3f)
         } else 0f
         val eyeY = seatEyeHeight + bob
-        val lookX = camX - sin(camYaw) * cos(camPitch)
-        val lookY = eyeY + sin(camPitch)
-        val lookZ = camZ - cos(camYaw) * cos(camPitch)
-        Matrix.setLookAtM(viewMatrix, 0, camX, eyeY, camZ, lookX, lookY, lookZ, 0f, 1f, 0f)
+
+        val renderCamX: Float
+        val renderCamY: Float
+        val renderCamZ: Float
+        val lookX: Float
+        val lookY: Float
+        val lookZ: Float
+
+        if (isWardrobeMode) {
+            // Hero 3D Wardrobe Camera framing the customized avatar in front of the player
+            renderCamX = 0f
+            renderCamY = 1.42f
+            renderCamZ = 0.25f
+            lookX = 0f
+            lookY = 1.08f
+            lookZ = 2.60f
+        } else if (dropAnimActive) {
+            // Smooth cubic ease-in-out glide from Wardrobe Camera right into 1st-person eyes!
+            val p = dropAnimProgress
+            val ease = if (p < 0.5f) 4f * p * p * p else 1f - ((-2f * p + 2f).let { it * it * it }) / 2f
+            renderCamX = lerp(0f, camX, ease)
+            renderCamY = lerp(1.42f, eyeY, ease)
+            renderCamZ = lerp(0.25f, camZ, ease)
+            lookX = lerp(0f, camX - sin(camYaw) * cos(camPitch), ease)
+            lookY = lerp(1.08f, eyeY + sin(camPitch), ease)
+            lookZ = lerp(2.60f, camZ - cos(camYaw) * cos(camPitch), ease)
+        } else if (emoteCamBlend > 0.02f) {
+            // Smooth 3rd-person camera pullback so player watches their own Emote live!
+            val pull = 1.85f * emoteCamBlend
+            renderCamX = camX - sin(camYaw) * pull
+            renderCamY = lerp(eyeY, 1.48f, emoteCamBlend)
+            renderCamZ = camZ - cos(camYaw) * pull
+            lookX = lerp(camX - sin(camYaw) * cos(camPitch), camX, emoteCamBlend)
+            lookY = lerp(eyeY + sin(camPitch), 1.15f, emoteCamBlend)
+            lookZ = lerp(camZ - cos(camYaw) * cos(camPitch), camZ, emoteCamBlend)
+        } else {
+            renderCamX = camX
+            renderCamY = eyeY
+            renderCamZ = camZ
+            lookX = camX - sin(camYaw) * cos(camPitch)
+            lookY = eyeY + sin(camPitch)
+            lookZ = camZ - cos(camYaw) * cos(camPitch)
+        }
+        Matrix.setLookAtM(viewMatrix, 0, renderCamX, renderCamY, renderCamZ, lookX, lookY, lookZ, 0f, 1f, 0f)
         Matrix.multiplyMM(vpMatrix, 0, projMatrix, 0, viewMatrix, 0)
 
         val inCorridor = (currentRoom == RoomType.PHOTOS || currentRoom == RoomType.DOCUMENTS)
@@ -753,12 +908,13 @@ class GalleryRenderer(
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
 
         litShader.use()
-        GLES20.glUniform3f(litShader.uCameraPos, camX, eyeY, camZ)
+        GLES20.glUniform3f(litShader.uCameraPos, renderCamX, renderCamY, renderCamZ)
+        val cinemaLiveAmbi = (currentRoom == RoomType.VIDEOS && videoPlaying)
         GLES20.glUniform3f(
             litShader.uAmbientColor,
-            lerp(0.22f, 0.62f, currentDay),
-            lerp(0.22f, 0.60f, currentDay),
-            lerp(0.27f, 0.56f, currentDay)
+            if (cinemaLiveAmbi) lerp(0.16f + ambiR * 0.22f, 0.60f, currentDay) else lerp(0.22f, 0.62f, currentDay),
+            if (cinemaLiveAmbi) lerp(0.16f + ambiG * 0.22f, 0.58f, currentDay) else lerp(0.22f, 0.60f, currentDay),
+            if (cinemaLiveAmbi) lerp(0.19f + ambiB * 0.22f, 0.54f, currentDay) else lerp(0.27f, 0.56f, currentDay)
         )
         GLES20.glUniform3f(litShader.uSunDir, 0.25f, 0.92f, 0.28f)
         GLES20.glUniform3f(
@@ -772,14 +928,26 @@ class GalleryRenderer(
         val fogFar = if (inCorridor) lerp(30f, 34f, currentDay) else lerp(42f, 64f, currentDay)
         GLES20.glUniform1f(litShader.uFogNear, fogNear)
         GLES20.glUniform1f(litShader.uFogFar, fogFar)
-        GLES20.glUniform3f(litShader.uLightPos, camX, 3.6f, camZ)
-        GLES20.glUniform3f(
-            litShader.uLightColor,
-            1.0f,
-            lerp(0.84f, 0.94f, currentDay),
-            lerp(0.62f, 0.85f, currentDay)
-        )
-        GLES20.glUniform1f(litShader.uLightIntensity, lerp(1.25f, 0.55f, currentDay))
+        if (cinemaLiveAmbi) {
+            // Real-time TV Ambilight illuminates sofa, coffee table, rug, speakers & room walls!
+            GLES20.glUniform3f(litShader.uLightPos, 0f, 2.45f, -15.2f)
+            GLES20.glUniform3f(
+                litShader.uLightColor,
+                lerp(ambiR, 0.5f + ambiR * 0.5f, currentDay),
+                lerp(ambiG, 0.5f + ambiG * 0.5f, currentDay),
+                lerp(ambiB, 0.5f + ambiB * 0.5f, currentDay)
+            )
+            GLES20.glUniform1f(litShader.uLightIntensity, lerp(3.4f, 1.35f, currentDay))
+        } else {
+            GLES20.glUniform3f(litShader.uLightPos, renderCamX, 3.6f, renderCamZ)
+            GLES20.glUniform3f(
+                litShader.uLightColor,
+                1.0f,
+                lerp(0.84f, 0.94f, currentDay),
+                lerp(0.62f, 0.85f, currentDay)
+            )
+            GLES20.glUniform1f(litShader.uLightIntensity, lerp(1.25f, 0.55f, currentDay))
+        }
 
         activeDoorPlacements.clear()
 
@@ -817,6 +985,9 @@ class GalleryRenderer(
             renderSwingingDoors()
         }
 
+        // Render Local Player's 3D Avatar on Start Wardrobe Pedestal, during Drop-In, or during Emotes!
+        renderLocalAvatarIfVisible(nowMs, renderCamX, renderCamZ)
+
         // Render connected Co-op friend's articulated 3D character!
         renderPeerAvatar(dt, eyeY)
 
@@ -844,6 +1015,10 @@ class GalleryRenderer(
     }
 
     private fun updateMovement(dt: Float) {
+        if (isWardrobeMode || dropAnimActive) {
+            velX = 0f; velZ = 0f
+            return
+        }
         if (isSeated) {
             velX = 0f; velZ = 0f
             onLocalPoseChanged?.invoke(camX, seatEyeHeight, camZ, camYaw, camPitch, currentRoom, true, false)
@@ -1620,17 +1795,17 @@ class GalleryRenderer(
         GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE)
         GLES20.glDepthMask(false)
 
-        if (nightFactor > 0.05f) {
-            val pulse = if (videoPlaying) (0.82f + 0.18f * sin(animTime * 2.4f) * (0.4f + energy)) else 0.60f
-            val spillAlpha = (nightFactor * 0.55f * pulse).coerceIn(0f, 0.85f)
-            val spillR = lerp(0.45f, 0.72f, 0.5f + 0.5f * sin(animTime * 0.7f))
-            val spillG = lerp(0.55f, 0.78f, 0.5f + 0.5f * sin(animTime * 0.7f + 1.5f))
-            val spillB = 1.0f
+        val ambiStrength = if (videoPlaying) lerp(0.78f, 0.28f, currentDay) else (nightFactor * 0.35f)
+        if (ambiStrength > 0.05f) {
+            val spillR = if (videoPlaying) ambiR else 0.55f
+            val spillG = if (videoPlaying) ambiG else 0.65f
+            val spillB = if (videoPlaying) ambiB else 1.0f
 
-            drawGlowPlane(0f, tvY, -16.44f, 0f, 0f, tvMaxW + 3.4f, tvMaxH + 2.2f, spillR, spillG, spillB, spillAlpha)
-            drawGlowPlane(-5.42f, tvY, -14.8f, 0f, 90f, 4.2f, 3.6f, spillR, spillG, spillB, spillAlpha * 0.42f)
-            drawGlowPlane(5.42f, tvY, -14.8f, 0f, -90f, 4.2f, 3.6f, spillR, spillG, spillB, spillAlpha * 0.42f)
-            drawGlowPlane(0f, 0.03f, -14.4f, -90f, 0f, 6.2f, 3.6f, spillR, spillG, spillB, spillAlpha * 0.30f)
+            // Dynamic TV Ambilight washes back wall, side walls, floor & coffee table in the exact live TV color!
+            drawGlowPlane(0f, tvY, -16.44f, 0f, 0f, tvMaxW + 4.2f, tvMaxH + 2.8f, spillR, spillG, spillB, ambiStrength)
+            drawGlowPlane(-5.42f, tvY, -14.2f, 0f, 90f, 5.4f, 4.0f, spillR, spillG, spillB, ambiStrength * 0.52f)
+            drawGlowPlane(5.42f, tvY, -14.2f, 0f, -90f, 5.4f, 4.0f, spillR, spillG, spillB, ambiStrength * 0.52f)
+            drawGlowPlane(0f, 0.035f, -13.2f, -90f, 0f, 7.6f, 5.8f, spillR, spillG, spillB, ambiStrength * 0.42f)
         }
 
         if (currentDay > 0.08f) {
@@ -2525,7 +2700,10 @@ class GalleryRenderer(
             camX = camX,
             camZ = camZ,
             nameplateTexId = peerNameTexId,
-            chatBubbleTexId = chatTex
+            chatBubbleTexId = chatTex,
+            profile = peerAvatarProfile,
+            emote = peerEmote,
+            emoteTimeSec = ((System.currentTimeMillis() - peerEmoteStartMs).coerceAtLeast(0L)) / 1000f
         )
     }
 
@@ -2872,6 +3050,130 @@ class GalleryRenderer(
         drawSphere(px, 1.16f, pz, 0.64f, 0.16f, 0.52f, 0.24f, 0, 0.08f, 0.25f, 0f)
         drawSphere(px - 0.18f, 1.38f, pz + 0.14f, 0.44f, 0.20f, 0.62f, 0.28f, 0, 0.08f, 0.25f, 0f)
         drawSphere(px + 0.16f, 1.34f, pz - 0.14f, 0.42f, 0.14f, 0.48f, 0.22f, 0, 0.08f, 0.25f, 0f)
+    }
+
+    private fun setupAmbilightFbo() {
+        val fbos = IntArray(1)
+        val texs = IntArray(1)
+        GLES20.glGenFramebuffers(1, fbos, 0)
+        GLES20.glGenTextures(1, texs, 0)
+        ambiFboId = fbos[0]
+        ambiTexId = texs[0]
+
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ambiTexId)
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, 8, 8, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, ambiFboId)
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, ambiTexId, 0)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+    }
+
+    private fun sampleCinemaAmbilight() {
+        if (ambiFboId == 0 || videoTexId == 0) return
+        try {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, ambiFboId)
+            GLES20.glViewport(0, 0, 8, 8)
+            GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+            GLES20.glDisable(GLES20.GL_CULL_FACE)
+
+            videoShader.use()
+            GLES20.glUniformMatrix4fv(videoShader.uMvp, 1, false, ambiIdentityMvp, 0)
+            GLES20.glUniformMatrix4fv(videoShader.uTexMatrix, 1, false, videoTexMatrix, 0)
+            GLES20.glUniform1f(videoShader.uGlare, 0f)
+            videoShader.bindExternalTexture(videoTexId)
+            unitPlane.drawVideo(videoShader)
+
+            ambiPixelBuf.position(0)
+            GLES20.glReadPixels(0, 0, 8, 8, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, ambiPixelBuf)
+
+            var sumR = 0L; var sumG = 0L; var sumB = 0L
+            for (i in 0 until 64) {
+                val base = i * 4
+                sumR += (ambiPixelBuf.get(base).toInt() and 0xFF)
+                sumG += (ambiPixelBuf.get(base + 1).toInt() and 0xFF)
+                sumB += (ambiPixelBuf.get(base + 2).toInt() and 0xFF)
+            }
+            val avgR = (sumR / 64f) / 255f
+            val avgG = (sumG / 64f) / 255f
+            val avgB = (sumB / 64f) / 255f
+            // Boost chroma slightly so real green/red/blue movie scenes paint the room vividly!
+            val luma = 0.299f * avgR + 0.587f * avgG + 0.114f * avgB
+            targetAmbiR = (luma + (avgR - luma) * 1.55f).coerceIn(0.08f, 1.0f)
+            targetAmbiG = (luma + (avgG - luma) * 1.55f).coerceIn(0.08f, 1.0f)
+            targetAmbiB = (luma + (avgB - luma) * 1.55f).coerceIn(0.08f, 1.0f)
+        } catch (_: Throwable) {
+        } finally {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            GLES20.glViewport(0, 0, max(1, viewportW), max(1, viewportH))
+            GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+            GLES20.glEnable(GLES20.GL_CULL_FACE)
+        }
+    }
+
+    private fun renderLocalAvatarIfVisible(nowMs: Long, rCamX: Float, rCamZ: Float) {
+        val showForWardrobe = isWardrobeMode || (dropAnimActive && dropAnimProgress < 0.78f)
+        val showForEmote = emoteCamBlend > 0.08f
+        if (!showForWardrobe && !showForEmote) return
+
+        val emTime = ((nowMs - localEmoteStartMs).coerceAtLeast(0L)) / 1000f
+        if (showForWardrobe) {
+            // Glowing circular Wardrobe Turntable Platform right under the character!
+            val ac = AvatarCustomization.rgbFloats(localAvatarProfile.accentColor)
+            drawCylY(0f, 0.04f, 2.60f, 1.38f, 0.08f, 0.11f, 0.12f, 0.17f, 0.08f, 0.85f)
+            drawCylY(0f, 0.085f, 2.60f, 1.44f, 0.02f, ac[0], ac[1], ac[2], 0.85f, 0.9f)
+            avatarRenderer.drawHumanoidAvatar(
+                shader = litShader,
+                vpMatrix = vpMatrix,
+                unitPlane = unitPlane,
+                unitBox = unitBox,
+                cylY = cylY,
+                sphere = sphere,
+                x = 0f,
+                z = 2.60f,
+                yawRad = wardrobeAvatarYaw,
+                pitchRad = 0f,
+                walkPhase = 0f,
+                isSeated = false,
+                isMoving = false,
+                isHostPeer = true,
+                camX = rCamX,
+                camZ = rCamZ,
+                nameplateTexId = 0,
+                chatBubbleTexId = 0,
+                profile = localAvatarProfile,
+                emote = localEmote,
+                emoteTimeSec = emTime,
+                baseY = 0.08f
+            )
+        } else {
+            avatarRenderer.drawHumanoidAvatar(
+                shader = litShader,
+                vpMatrix = vpMatrix,
+                unitPlane = unitPlane,
+                unitBox = unitBox,
+                cylY = cylY,
+                sphere = sphere,
+                x = camX,
+                z = camZ,
+                yawRad = camYaw,
+                pitchRad = camPitch,
+                walkPhase = 0f,
+                isSeated = isSeated,
+                isMoving = false,
+                isHostPeer = (coopRole != CoopRole.GUEST),
+                camX = rCamX,
+                camZ = rCamZ,
+                nameplateTexId = 0,
+                chatBubbleTexId = 0,
+                profile = localAvatarProfile,
+                emote = localEmote,
+                emoteTimeSec = emTime,
+                baseY = 0f
+            )
+        }
     }
 
     fun release() {
