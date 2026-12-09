@@ -55,6 +55,7 @@ enum class TargetType {
     APP_SCREEN,
     APP_SOFA_SIT,
     CLASS_CHAIR_SIT,
+    DOOR_LOCKER,
     WHITEBOARD
 }
 
@@ -67,6 +68,16 @@ data class TargetInfo(
 
 private data class DoorPlacement(
     val folder: CustomRoomFolder,
+    val x: Float,
+    val z: Float,
+    val rotY: Float,
+    val nx: Float,
+    val nz: Float
+)
+
+private data class LockerPlacement(
+    val doorId: String,
+    val title: String,
     val x: Float,
     val z: Float,
     val rotY: Float,
@@ -187,6 +198,9 @@ class GalleryRenderer(
     // Dynamic custom-door nameplate textures
     private val doorSignTextures = ConcurrentHashMap<String, Int>()
     private val activeDoorPlacements = ArrayList<DoorPlacement>()
+    private val activeLockerPlacements = ArrayList<LockerPlacement>()
+    @Volatile private var lockedDoorIds: Set<String> = emptySet()
+    @Volatile private var pinProtectedDoorIds: Set<String> = emptySet()
 
     // Hardware zero-copy Video SurfaceTexture
     private var videoTexId = 0
@@ -308,7 +322,7 @@ class GalleryRenderer(
 
     fun getActivePhotoList(): List<MediaItem> {
         val cf = activeCustomFolder
-        return if (cf != null && (cf.category == RoomCategory.PHOTOS || cf.category == RoomCategory.OTHERS)) {
+        return if (cf != null && (cf.category == RoomCategory.PHOTOS || cf.category == RoomCategory.OTHERS || cf.category == RoomCategory.VAULT)) {
             cf.items
         } else photos
     }
@@ -337,7 +351,7 @@ class GalleryRenderer(
         currentVideoIndex = 0
         currentAudioIndex = 0
         val targetRoom = when (folder.category) {
-            RoomCategory.PHOTOS, RoomCategory.OTHERS -> RoomType.PHOTOS
+            RoomCategory.PHOTOS, RoomCategory.OTHERS, RoomCategory.VAULT -> RoomType.PHOTOS
             RoomCategory.VIDEOS -> RoomType.VIDEOS
             RoomCategory.AUDIO -> RoomType.AUDIO
             RoomCategory.DOCUMENTS -> RoomType.DOCUMENTS
@@ -361,7 +375,7 @@ class GalleryRenderer(
             RoomCategory.VIDEOS -> RoomType.VIDEOS
             RoomCategory.AUDIO -> RoomType.AUDIO
             RoomCategory.DOCUMENTS -> RoomType.DOCUMENTS
-            RoomCategory.OTHERS -> RoomType.LOBBY
+            RoomCategory.OTHERS, RoomCategory.VAULT -> RoomType.LOBBY
         }
         placePlayerInRoom(parentRoom)
         currentRoom = parentRoom
@@ -495,6 +509,17 @@ class GalleryRenderer(
         drawDoorWantedOpen = !drawDoorWantedOpen
         onDoorSound?.invoke(drawDoorWantedOpen)
         onLocalDoorToggled?.invoke("DRAWING", drawDoorWantedOpen)
+    }
+
+    fun setLockStates(lockedIds: Set<String>, protectedIds: Set<String>) {
+        lockedDoorIds = lockedIds
+        pinProtectedDoorIds = protectedIds
+        if ("MAIN_VIDEOS" in lockedIds) cinemaDoorWantedOpen = false
+        if ("MAIN_PHOTOS" in lockedIds) photosDoorWantedOpen = false
+        if ("MAIN_AUDIO" in lockedIds) audioDoorWantedOpen = false
+        if ("MAIN_DOCUMENTS" in lockedIds) docsDoorWantedOpen = false
+        if ("MAIN_APPS" in lockedIds) appDoorWantedOpen = false
+        if ("MAIN_DRAWING" in lockedIds) drawDoorWantedOpen = false
     }
 
     fun applyRemoteDoorState(doorName: String, isOpen: Boolean) {
@@ -950,6 +975,7 @@ class GalleryRenderer(
         }
 
         activeDoorPlacements.clear()
+        activeLockerPlacements.clear()
 
         if (activeCustomFolder != null) {
             // Inside a Category Custom Room: render its dedicated 3D interior cleanly!
@@ -1288,7 +1314,15 @@ class GalleryRenderer(
         drawBox(0f, 0.94f, -0.4f, 1.22f, 0.06f, 1.22f, 0.85f, 0.67f, 0.36f, 0.25f, 0.9f)
 
         // Custom "Others (Mixed)" Room Doors mounted cleanly on Lobby flanking walls!
-        val othersRooms = customFolders.filter { it.category == RoomCategory.OTHERS }
+        // 3D Wall Keypad Lockers (Red/Green LED) right beside every main Lobby doorway!
+        drawWallLocker("MAIN_VIDEOS", "Cinema Room", 1.78f, -5.94f, 0f, 0f, 1f)
+        drawWallLocker("MAIN_DOCUMENTS", "Documents Library", -1.78f, 5.94f, 180f, 0f, -1f)
+        drawWallLocker("MAIN_PHOTOS", "Photos Gallery", -5.94f, -1.78f, 90f, 1f, 0f)
+        drawWallLocker("MAIN_AUDIO", "Music Hub", 5.94f, 1.78f, -90f, -1f, 0f)
+        drawWallLocker("MAIN_APPS", "App Lounge", 3.12f, 5.94f, 180f, 0f, -1f)
+        drawWallLocker("MAIN_DRAWING", "Drawing Room", -3.12f, 5.94f, 180f, 0f, -1f)
+
+        val othersRooms = customFolders.filter { it.category == RoomCategory.OTHERS || it.category == RoomCategory.VAULT }
         val slots = arrayOf(
             floatArrayOf(-3.8f, -5.94f, 0f, 0f, 1f),
             floatArrayOf(3.8f, -5.94f, 0f, 0f, 1f),
@@ -1446,6 +1480,11 @@ class GalleryRenderer(
             0f, rotY, 1.85f, 0.76f,
             1f, 1f, 1f, signTex, 0f, 0f, unlit = true
         )
+
+        // Wall-mounted 3D Keypad Locker right beside this Custom / Secret Vault door
+        val lx = if (facingZ) x + 1.22f * nz else x
+        val lz = if (facingZ) z else z - 1.22f * nx
+        drawWallLocker("CUSTOM_${folder.id}", folder.name, lx, lz, rotY, nx, nz)
     }
 
     private fun getOrCreateCustomDoorSign(folder: CustomRoomFolder): Int {
@@ -1467,10 +1506,10 @@ class GalleryRenderer(
         val pairs = max(10, (list.size + 1) / 2)
         val startX = photosFirstFrameX()
 
-        val isMixed = activeCustomFolder?.category == RoomCategory.OTHERS
-        val accentR = if (isMixed) 1.0f else 0.85f
-        val accentG = if (isMixed) 0.62f else 0.67f
-        val accentB = if (isMixed) 0.42f else 0.36f
+        val cfCat = activeCustomFolder?.category
+        val accentR = when (cfCat) { RoomCategory.VAULT -> 1.0f; RoomCategory.OTHERS -> 1.0f; else -> 0.85f }
+        val accentG = when (cfCat) { RoomCategory.VAULT -> 0.28f; RoomCategory.OTHERS -> 0.62f; else -> 0.67f }
+        val accentB = when (cfCat) { RoomCategory.VAULT -> 0.34f; RoomCategory.OTHERS -> 0.42f; else -> 0.36f }
 
         val wR = lerp(0.11f, 0.91f, currentDay)
         val wG = lerp(0.12f, 0.88f, currentDay)
@@ -2055,6 +2094,9 @@ class GalleryRenderer(
                 else -> raycastLookTarget(eyeY)
             }
         } else {
+            // Check if player is aiming directly at any 3D Door Keypad Locker!
+            val aimedLocker = raycastWallLocker(eyeY)
+
             // Check nearest Custom Room Door in current parent room
             var nearestCustom: DoorPlacement? = null
             var bestDist = 2.25f
@@ -2078,6 +2120,12 @@ class GalleryRenderer(
             val distSofa = hypot(camX - 0f, camZ - (-10.2f))
 
             found = when {
+                aimedLocker != null -> TargetInfo(
+                    TargetType.DOOR_LOCKER,
+                    -1,
+                    aimedLocker.title,
+                    aimedLocker.doorId
+                )
                 nearestCustom != null -> TargetInfo(
                     TargetType.CUSTOM_DOOR,
                     -1,
@@ -3174,6 +3222,78 @@ class GalleryRenderer(
                 baseY = 0f
             )
         }
+    }
+
+    private fun drawWallLocker(
+        doorId: String,
+        title: String,
+        x: Float,
+        z: Float,
+        rotY: Float,
+        nx: Float,
+        nz: Float
+    ) {
+        activeLockerPlacements.add(LockerPlacement(doorId, title, x, z, rotY, nx, nz))
+        val facingZ = abs(nz) > 0.5f
+        val y = 1.48f
+
+        val isLocked = doorId in lockedDoorIds
+        val hasPin = doorId in pinProtectedDoorIds
+        // RED LED = Locked, AMBER LED = Session Unlocked (PIN Active), GREEN LED = No PIN (Open)
+        val ledR = when { isLocked -> 1.0f; hasPin -> 1.0f; else -> 0.14f }
+        val ledG = when { isLocked -> 0.14f; hasPin -> 0.78f; else -> 0.96f }
+        val ledB = when { isLocked -> 0.22f; hasPin -> 0.18f; else -> 0.52f }
+
+        if (facingZ) {
+            // Brushed obsidian keypad housing
+            drawBox(x, y, z + nz * 0.06f, 0.30f, 0.44f, 0.09f, 0.11f, 0.12f, 0.16f, 0.08f, 0.85f)
+            // Metallic bezel frame
+            drawBox(x, y, z + nz * 0.09f, 0.24f, 0.38f, 0.04f, 0.22f, 0.24f, 0.30f, 0.08f, 0.9f)
+            // Bright Status LED Strip at top of locker
+            drawBox(x, y + 0.12f, z + nz * 0.115f, 0.18f, 0.055f, 0.025f, ledR, ledG, ledB, 1.35f, 0.6f)
+            // Mini backlit 3x3 keypad buttons
+            for (r in 0 until 3) {
+                for (c in -1..1) {
+                    drawBox(
+                        x + c * 0.055f, y + 0.02f - r * 0.06f, z + nz * 0.112f,
+                        0.036f, 0.036f, 0.02f, 0.76f, 0.82f, 0.92f, 0.32f, 0.6f
+                    )
+                }
+            }
+        } else {
+            drawBox(x + nx * 0.06f, y, z, 0.09f, 0.44f, 0.30f, 0.11f, 0.12f, 0.16f, 0.08f, 0.85f)
+            drawBox(x + nx * 0.09f, y, z, 0.04f, 0.38f, 0.24f, 0.22f, 0.24f, 0.30f, 0.08f, 0.9f)
+            drawBox(x + nx * 0.115f, y + 0.12f, z, 0.025f, 0.055f, 0.18f, ledR, ledG, ledB, 1.35f, 0.6f)
+            for (r in 0 until 3) {
+                for (c in -1..1) {
+                    drawBox(
+                        x + nx * 0.112f, y + 0.02f - r * 0.06f, z + c * 0.055f,
+                        0.02f, 0.036f, 0.036f, 0.76f, 0.82f, 0.92f, 0.32f, 0.6f
+                    )
+                }
+            }
+        }
+    }
+
+    private fun raycastWallLocker(eyeY: Float): LockerPlacement? {
+        val dirX = -sin(camYaw) * cos(camPitch)
+        val dirY = sin(camPitch)
+        val dirZ = -cos(camYaw) * cos(camPitch)
+        var best: LockerPlacement? = null
+        var bestDist = 3.8f
+        for (lp in activeLockerPlacements) {
+            val vx = lp.x - camX
+            val vy = 1.48f - eyeY
+            val vz = lp.z - camZ
+            val dist = kotlin.math.sqrt(vx * vx + vy * vy + vz * vz)
+            if (dist < 0.35f || dist > bestDist) continue
+            val dot = (vx * dirX + vy * dirY + vz * dirZ) / dist
+            if (dot > 0.955f) {
+                bestDist = dist
+                best = lp
+            }
+        }
+        return best
     }
 
     fun release() {

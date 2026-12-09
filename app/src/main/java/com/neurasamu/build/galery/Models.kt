@@ -7,7 +7,8 @@ enum class RoomCategory(val label: String, val icon: String, val accentColor: In
     VIDEOS("Videos", "🎬", 0xFF9D6BFF.toInt()),
     AUDIO("Audios", "🎵", 0xFF00E5FF.toInt()),
     DOCUMENTS("Documents", "📄", 0xFF7FD6A4.toInt()),
-    OTHERS("Others (Mixed)", "📦", 0xFFFF9E6D.toInt());
+    OTHERS("Others (Mixed)", "📦", 0xFFFF9E6D.toInt()),
+    VAULT("Secret Vault", "🔐", 0xFFFF4A5A.toInt());
 
     companion object {
         fun fromName(raw: String?): RoomCategory {

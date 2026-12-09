@@ -34,7 +34,8 @@ class CustomRoomManagerOverlay(
     private val getAllAudios: () -> List<MediaItem> = { emptyList() },
     private val getAllDocuments: () -> List<MediaItem> = { emptyList() },
     private val onEnterCustomRoom: (CustomRoomFolder) -> Unit,
-    private val onRoomsSaved: (List<CustomRoomFolder>) -> Unit
+    private val onRoomsSaved: (List<CustomRoomFolder>) -> Unit,
+    private val onVaultCreated: (CustomRoomFolder) -> Unit = {}
 ) : FrameLayout(context) {
 
     private enum class ScreenMode { FOLDERS, FOLDER_DETAIL, ADD_PICKER }
@@ -165,6 +166,7 @@ class CustomRoomManagerOverlay(
             RoomCategory.AUDIO -> "Door inside Music Hub"
             RoomCategory.DOCUMENTS -> "Door inside Documents Library"
             RoomCategory.OTHERS -> "Door inside Central Lobby (Mixed)"
+            RoomCategory.VAULT -> "PIN-Protected Secret Vault in Lobby"
         }
     }
 
@@ -327,7 +329,7 @@ class CustomRoomManagerOverlay(
         backBtn.visibility = View.VISIBLE
         headerTitle.text = "Add ${folder.category.label} → ${folder.name}"
 
-        if (folder.category == RoomCategory.OTHERS) {
+        if (folder.category == RoomCategory.OTHERS || folder.category == RoomCategory.VAULT) {
             secondaryBtn.visibility = View.VISIBLE
             secondaryBtn.text = "Filter: ${othersFilterCat.label}"
             secondaryBtn.setOnClickListener {
@@ -369,13 +371,14 @@ class CustomRoomManagerOverlay(
             renderCurrentScreen()
         }
 
-        val activeCat = if (folder.category == RoomCategory.OTHERS) othersFilterCat else folder.category
+        val activeCat = if (folder.category == RoomCategory.OTHERS || folder.category == RoomCategory.VAULT) othersFilterCat else folder.category
         val source = when (activeCat) {
             RoomCategory.PHOTOS -> getAllPhotos()
             RoomCategory.VIDEOS -> getAllVideos()
             RoomCategory.AUDIO -> getAllAudios()
             RoomCategory.DOCUMENTS -> getAllDocuments()
             RoomCategory.OTHERS -> getAllPhotos()
+            RoomCategory.VAULT -> getAllPhotos()
         }
 
         if (source.isEmpty()) {
@@ -531,6 +534,9 @@ class CustomRoomManagerOverlay(
                 othersFilterCat = RoomCategory.PHOTOS
                 selectedForAdd.clear()
                 renderCurrentScreen()
+                if (category == RoomCategory.VAULT) {
+                    onVaultCreated(folder)
+                }
             }
             .setNegativeButton("Cancel", null)
             .show()

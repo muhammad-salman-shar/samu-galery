@@ -127,6 +127,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var coopManager: CoopMultiplayerManager
     private lateinit var avatarOverlay: AvatarCustomizationOverlay
     private lateinit var soundFx: SoundEffectsManager
+    private lateinit var lockManager: RoomLockManager
+    private lateinit var doorLockOverlay: DoorLockOverlay
     private var localAvatarProfile = AvatarCustomization()
 
     private var isFullscreenVideo = false
@@ -301,10 +303,13 @@ class MainActivity : AppCompatActivity() {
             getAllVideos = { videos },
             getAllAudios = { audios },
             getAllDocuments = { documents },
-            onEnterCustomRoom = { folder -> enterCustomFolder(folder) },
+            onEnterCustomRoom = { folder -> tryEnterCustomFolder(folder) },
             onRoomsSaved = { updated ->
                 customFolders = updated.toMutableList()
                 renderer.setCustomFolders(customFolders)
+            },
+            onVaultCreated = { folder ->
+                doorLockOverlay.openForLocker("CUSTOM_${folder.id}", folder.name)
             }
         )
         customRoomOverlay.setFolders(customFolders)
@@ -360,8 +365,21 @@ class MainActivity : AppCompatActivity() {
         // 8. Bulletproof 2-Player Co-op Engine & Overlay
         initCoopMultiplayer(root)
 
-        // 9. Door SFX + 3D Avatar Customization Start Screen
+        // 9. Door SFX + Room Keypad Lockers + 3D Avatar Customization Start Screen
         soundFx = SoundEffectsManager()
+        lockManager = RoomLockManager(this)
+        syncDoorLockStatesToRenderer()
+
+        doorLockOverlay = DoorLockOverlay(
+            context = this,
+            lockManager = lockManager,
+            onPlayBeep = { ok -> soundFx.playLockBeep(ok) },
+            onLockStateChanged = { _ -> syncDoorLockStatesToRenderer() }
+        )
+        root.addView(
+            doorLockOverlay,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
         localAvatarProfile = AvatarCustomization.load(this)
         renderer.setLocalAvatarProfile(localAvatarProfile)
         coopManager.localAvatarProfile = localAvatarProfile
@@ -460,6 +478,7 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
+                    doorLockOverlay.visibility == View.VISIBLE -> doorLockOverlay.close()
                     coopOverlay.visibility == View.VISIBLE -> coopOverlay.close()
                     drawingRoomOverlay.visibility == View.VISIBLE -> drawingRoomOverlay.close()
                     appLoungeOverlay.handleBack() -> {}
@@ -504,6 +523,7 @@ class MainActivity : AppCompatActivity() {
         val joyMaxRadius = dp(58).toFloat()
         view.setOnTouchListener { v, event ->
             if ((::avatarOverlay.isInitialized && avatarOverlay.visibility == View.VISIBLE) ||
+                (::doorLockOverlay.isInitialized && doorLockOverlay.visibility == View.VISIBLE) ||
                 coopOverlay.visibility == View.VISIBLE ||
                 drawingRoomOverlay.visibility == View.VISIBLE ||
                 appLoungeOverlay.isHtmlFullscreenActive() ||
@@ -826,7 +846,37 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun syncDoorLockStatesToRenderer() {
+        if (::lockManager.isInitialized) {
+            renderer.setLockStates(lockManager.getAllLockedDoorIds(), lockManager.getAllPinProtectedDoorIds())
+        }
+    }
+
+    private fun tryEnterCustomFolder(folder: CustomRoomFolder) {
+        val doorId = "CUSTOM_${folder.id}"
+        if (::lockManager.isInitialized && lockManager.isLockedNow(doorId)) {
+            soundFx.playLockBeep(false)
+            doorLockOverlay.openForLocker(doorId, folder.name) {
+                enterCustomFolder(folder)
+            }
+        } else {
+            enterCustomFolder(folder)
+        }
+    }
+
     private fun teleportToMainRoom(room: RoomType) {
+        val doorId = "MAIN_${room.name}"
+        if (room != RoomType.LOBBY && ::lockManager.isInitialized && lockManager.isLockedNow(doorId)) {
+            soundFx.playLockBeep(false)
+            doorLockOverlay.openForLocker(doorId, room.title) {
+                performTeleportToMainRoom(room)
+            }
+            return
+        }
+        performTeleportToMainRoom(room)
+    }
+
+    private fun performTeleportToMainRoom(room: RoomType) {
         if (renderer.activeCustomFolder != null) {
             currentVideoIndex = 0
             currentAudioIndex = 0
@@ -1595,17 +1645,20 @@ class MainActivity : AppCompatActivity() {
         when (currentTarget.type) {
             TargetType.PHOTO -> openLightbox(renderer.getActivePhotoList(), currentTarget.index)
             TargetType.DOCUMENT -> openLightbox(renderer.getActiveDocumentList(), currentTarget.index)
-            TargetType.GATE_CINEMA -> glView.queueEvent { renderer.toggleCinemaGate() }
-            TargetType.GATE_PHOTOS -> glView.queueEvent { renderer.togglePhotosGate() }
-            TargetType.GATE_AUDIO -> glView.queueEvent { renderer.toggleAudioGate() }
-            TargetType.GATE_DOCUMENTS -> glView.queueEvent { renderer.toggleDocsGate() }
+            TargetType.DOOR_LOCKER -> {
+                doorLockOverlay.openForLocker(currentTarget.customFolderId, currentTarget.label)
+            }
+            TargetType.GATE_CINEMA -> guardDoorToggle("MAIN_VIDEOS", "Cinema Room") { renderer.toggleCinemaGate() }
+            TargetType.GATE_PHOTOS -> guardDoorToggle("MAIN_PHOTOS", "Photos Gallery") { renderer.togglePhotosGate() }
+            TargetType.GATE_AUDIO -> guardDoorToggle("MAIN_AUDIO", "Music Hub") { renderer.toggleAudioGate() }
+            TargetType.GATE_DOCUMENTS -> guardDoorToggle("MAIN_DOCUMENTS", "Documents Library") { renderer.toggleDocsGate() }
+            TargetType.GATE_APPS -> guardDoorToggle("MAIN_APPS", "App Lounge") { renderer.toggleAppGate() }
+            TargetType.GATE_DRAWING -> guardDoorToggle("MAIN_DRAWING", "Drawing Room") { renderer.toggleDrawGate() }
             TargetType.CUSTOM_DOOR -> {
                 val folder = customFolders.firstOrNull { it.id == currentTarget.customFolderId }
-                if (folder != null) enterCustomFolder(folder)
+                if (folder != null) tryEnterCustomFolder(folder)
             }
             TargetType.EXIT_CUSTOM -> exitCustomFolder()
-            TargetType.GATE_APPS -> glView.queueEvent { renderer.toggleAppGate() }
-            TargetType.GATE_DRAWING -> glView.queueEvent { renderer.toggleDrawGate() }
             TargetType.SOFA_SIT -> glView.queueEvent { renderer.sitOnSofa() }
             TargetType.APP_SOFA_SIT -> glView.queueEvent { renderer.sitOnAppLoungeSofa() }
             TargetType.CLASS_CHAIR_SIT -> glView.queueEvent { renderer.sitOnClassChair(currentTarget.index) }
@@ -1644,6 +1697,7 @@ class MainActivity : AppCompatActivity() {
             target.type == TargetType.EXIT_CUSTOM ||
             target.type == TargetType.GATE_APPS ||
             target.type == TargetType.GATE_DRAWING ||
+            target.type == TargetType.DOOR_LOCKER ||
             target.type == TargetType.CLASS_CHAIR_SIT ||
             target.type == TargetType.SOFA_SIT ||
             target.type == TargetType.APP_SOFA_SIT ||
@@ -1656,6 +1710,10 @@ class MainActivity : AppCompatActivity() {
 
         if (hasTarget && (isHudVisible || isDoorOrSeat)) {
             actionPill.text = when (target.type) {
+                TargetType.DOOR_LOCKER -> {
+                    val locked = ::lockManager.isInitialized && lockManager.isLockedNow(target.customFolderId)
+                    if (locked) "🔴 Unlock: ${target.label}" else "🔐 Locker: ${target.label}"
+                }
                 TargetType.PHOTO -> "Inspect: ${target.label}"
                 TargetType.DOCUMENT -> "Read: ${target.label}"
                 TargetType.CINEMA_SCREEN -> if (isCoopGuestLocked()) "Host Live TV" else if (cinemaPlayer?.isPlaying == true) "Pause Video" else "Play Video"
@@ -2346,6 +2404,17 @@ class MainActivity : AppCompatActivity() {
         if (::coopManager.isInitialized) coopManager.release()
         appLoungeOverlay.release()
         renderer.release()
+    }
+
+    private fun guardDoorToggle(doorId: String, title: String, action: () -> Unit) {
+        if (::lockManager.isInitialized && lockManager.isLockedNow(doorId)) {
+            soundFx.playLockBeep(false)
+            doorLockOverlay.openForLocker(doorId, title) {
+                glView.queueEvent { action() }
+            }
+        } else {
+            glView.queueEvent { action() }
+        }
     }
 
     private fun promptEmoteOrAvatar() {
