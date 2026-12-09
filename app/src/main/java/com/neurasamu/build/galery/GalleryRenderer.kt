@@ -264,9 +264,9 @@ class GalleryRenderer(
     @Volatile private var targetDay = 0f
     private var currentDay = 0f
 
-    private var camX = 0f
-    private var camZ = 2.6f
-    private var camYaw = 0f
+    @Volatile var camX = 0f
+    @Volatile var camZ = 2.6f
+    @Volatile var camYaw = 0f
     private var camPitch = 0f
     private var velX = 0f
     private var velZ = 0f
