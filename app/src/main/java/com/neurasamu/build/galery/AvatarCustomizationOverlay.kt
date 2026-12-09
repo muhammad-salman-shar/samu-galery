@@ -154,7 +154,7 @@ class AvatarCustomizationOverlay(
             elevation = dp(8).toFloat()
             setOnClickListener {
                 AvatarCustomization.save(context, profile)
-                visibility = View.GONE
+                this@AvatarCustomizationOverlay.visibility = View.GONE
                 onStartGallery(profile)
             }
         }
