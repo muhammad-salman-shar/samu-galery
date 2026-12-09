@@ -79,7 +79,8 @@ class CoopMultiplayerManager(
     private val onRemoteDrawEvent: (JSONObject) -> Unit,
     private val onHostDiscovered: (List<DiscoveredHost>) -> Unit,
     private val onPeerProfileUpdated: (AvatarCustomization) -> Unit = {},
-    private val onPeerEmoteReceived: (AvatarEmote) -> Unit = {}
+    private val onPeerEmoteReceived: (AvatarEmote) -> Unit = {},
+    private val onRemotePhotoReaction: (photoKey: String, author: String, emoji: String, note: String) -> Unit = { _, _, _, _ -> }
 ) {
 
     companion object {
@@ -97,6 +98,8 @@ class CoopMultiplayerManager(
     @Volatile var peerName: String = "Friend"
         private set
     @Volatile var hostIpAddress: String = ""
+        private set
+    @Volatile var peerIpAddress: String = ""
         private set
 
     // Host's active Cinema Video & Music Hub Audio (stable URLs -> ZERO re-buffer lag!)
@@ -297,6 +300,7 @@ class CoopMultiplayerManager(
         stopDiscoveryScan()
         releaseMulticastLock()
         isConnected = false
+        peerIpAddress = ""
         val prevRole = role
         role = CoopRole.NONE
         photoJpegCache.evictAll()
@@ -363,6 +367,18 @@ class CoopMultiplayerManager(
     fun sendEmote(emote: AvatarEmote) {
         if (!isConnected || role == CoopRole.NONE) return
         sendJson(JSONObject().put("t", "EMOTE").put("em", emote.name))
+    }
+
+    fun sendPhotoReaction(photoKey: String, emoji: String, note: String) {
+        if (!isConnected || role == CoopRole.NONE) return
+        sendJson(
+            JSONObject()
+                .put("t", "PHOTO_REACT")
+                .put("k", photoKey)
+                .put("from", localPlayerName)
+                .put("em", emoji)
+                .put("note", note)
+        )
     }
 
     fun sendPlayerPose(
@@ -475,6 +491,7 @@ class CoopMultiplayerManager(
 
     private fun attachActiveSocket(sock: Socket) {
         activeSocket = sock
+        peerIpAddress = sock.inetAddress?.hostAddress ?: hostIpAddress
         activeWriter = PrintWriter(sock.getOutputStream(), true)
         isConnected = true
         onStatusChanged(role, true, "Connected (${if (role == CoopRole.HOST) "Host" else "Guest"})")
@@ -597,6 +614,17 @@ class CoopMultiplayerManager(
                 "EMOTE" -> {
                     val em = AvatarEmote.fromName(obj.optString("em", "NONE"))
                     if (em != AvatarEmote.NONE) onPeerEmoteReceived(em)
+                }
+                "PHOTO_REACT" -> {
+                    val k = obj.optString("k", "")
+                    if (k.isNotEmpty()) {
+                        onRemotePhotoReaction(
+                            k,
+                            obj.optString("from", peerName),
+                            obj.optString("em", ""),
+                            obj.optString("note", "")
+                        )
+                    }
                 }
                 "PHOTOS" -> {
                     val arr = obj.optJSONArray("items") ?: return

@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.util.LruCache
 import android.util.TypedValue
@@ -65,7 +66,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var dayBtn: TextView
     private lateinit var coopBtn: TextView
     private lateinit var emoteBtn: TextView
+    private lateinit var micBtn: TextView
     private lateinit var chatBtn: TextView
+    private lateinit var miniMapView: MiniMapView
     private lateinit var createRoomBtn: TextView
     private lateinit var windowBtn: TextView
     private lateinit var hideHudBtn: TextView
@@ -129,6 +132,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var soundFx: SoundEffectsManager
     private lateinit var lockManager: RoomLockManager
     private lateinit var doorLockOverlay: DoorLockOverlay
+    private lateinit var voiceChat: VoiceChatManager
+    private lateinit var photoNotesStore: PhotoNotesStore
+    @Volatile private var latestPeerState: PeerAvatarState = PeerAvatarState()
+    private var micLastTapMs = 0L
+    private var micHoldTriggered = false
+    private var micSingleTapRunnable: Runnable? = null
+    private var micHoldStartRunnable: Runnable? = null
     private var localAvatarProfile = AvatarCustomization()
 
     private var isFullscreenVideo = false
@@ -140,6 +150,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var lightboxImage: ImageView
     private lateinit var lightboxTitle: TextView
     private lateinit var lightboxMeta: TextView
+    private lateinit var lightboxNotesText: TextView
+    private lateinit var lightboxReactRow: LinearLayout
     private lateinit var lightboxOpenExtBtn: TextView
     private var lightboxItems: List<MediaItem> = emptyList()
     private var lightboxIndex = -1
@@ -211,6 +223,16 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         loadDeviceMedia()
+    }
+
+    private val micPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            Toast.makeText(this, "Mic enabled! Hold or Double-Tap Mic button", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "Microphone permission denied", Toast.LENGTH_SHORT).show()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -367,7 +389,20 @@ class MainActivity : AppCompatActivity() {
 
         // 9. Door SFX + Room Keypad Lockers + 3D Avatar Customization Start Screen
         soundFx = SoundEffectsManager()
+        photoNotesStore = PhotoNotesStore(this)
         lockManager = RoomLockManager(this)
+        voiceChat = VoiceChatManager(
+            onTxStateChanged = { talking ->
+                runOnUiThread { updateMicButtonVisual(txTalking = talking, rxTalking = false) }
+            },
+            onRxActivity = { peerTalking ->
+                runOnUiThread {
+                    if (!voiceChat.isTalking) {
+                        updateMicButtonVisual(txTalking = false, rxTalking = peerTalking)
+                    }
+                }
+            }
+        )
         syncDoorLockStatesToRenderer()
 
         doorLockOverlay = DoorLockOverlay(
@@ -408,6 +443,7 @@ class MainActivity : AppCompatActivity() {
                 coopManager.sendAvatarProfile(prof)
                 topHudWrapper.visibility = if (isHudVisible) View.VISIBLE else View.GONE
                 crosshairRing.visibility = if (isHudVisible) View.VISIBLE else View.GONE
+                miniMapView.visibility = if (isHudVisible) View.VISIBLE else View.GONE
                 glView.queueEvent { renderer.startFromWardrobe() }
             }
         )
@@ -418,6 +454,7 @@ class MainActivity : AppCompatActivity() {
         // Start directly in the 3D Avatar Studio with clean screen until START is tapped!
         topHudWrapper.visibility = View.GONE
         crosshairRing.visibility = View.GONE
+        miniMapView.visibility = View.GONE
 
         setContentView(root)
         setupBackNavigation()
@@ -717,6 +754,13 @@ class MainActivity : AppCompatActivity() {
         }
         topBar.addView(emoteBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply { marginEnd = dp(4) })
 
+        micBtn = makeChipButton("🎙 Mic", 0xAA1B2A38.toInt(), Color.parseColor("#6CEEFF")).apply {
+            visibility = View.GONE
+            typeface = Typeface.DEFAULT_BOLD
+            setupMicButtonGestures(this)
+        }
+        topBar.addView(micBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(29)).apply { marginEnd = dp(4) })
+
         chatBtn = makeChipButton("Chat", 0xAA2D2248.toInt(), Color.parseColor("#FFD6F5")).apply {
             visibility = View.GONE
             typeface = Typeface.DEFAULT_BOLD
@@ -768,6 +812,16 @@ class MainActivity : AppCompatActivity() {
         topHudWrapper.addView(dock, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         root.addView(topHudWrapper, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
+
+        // Bottom-Left Live Mini-Map Radar
+        miniMapView = MiniMapView(this)
+        root.addView(
+            miniMapView,
+            FrameLayout.LayoutParams(dp(116), dp(90), Gravity.BOTTOM or Gravity.START).apply {
+                marginStart = dp(10)
+                bottomMargin = dp(10)
+            }
+        )
 
         hudRestoreBtn = makeChipButton("UI", 0x6611131C.toInt(), Color.parseColor("#E8D6B3")).apply {
             visibility = View.GONE
@@ -1482,6 +1536,10 @@ class MainActivity : AppCompatActivity() {
         isHudVisible = visible
         topHudWrapper.visibility = if (visible) View.VISIBLE else View.GONE
         hudRestoreBtn.visibility = if (visible) View.GONE else View.VISIBLE
+        if (::miniMapView.isInitialized) {
+            val inWardrobe = (::avatarOverlay.isInitialized && avatarOverlay.visibility == View.VISIBLE)
+            miniMapView.visibility = if (visible && !inWardrobe) View.VISIBLE else View.GONE
+        }
         crosshairRing.visibility = if (visible && !appLoungeOverlay.isCursorModeActive) View.VISIBLE else View.GONE
         cinemaControls.visibility = if (visible && renderer.currentRoom == RoomType.VIDEOS) View.VISIBLE else View.GONE
         musicControls.visibility = if (visible && renderer.currentRoom == RoomType.AUDIO) View.VISIBLE else View.GONE
@@ -1518,8 +1576,34 @@ class MainActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             gravity = Gravity.CENTER
         }
+        lightboxNotesText = TextView(this).apply {
+            setTextColor(Color.parseColor("#FFD166"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(4), dp(8), dp(2))
+        }
+        lightboxReactRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, dp(2))
+        }
+        for (em in PhotoNotesStore.quickEmojis) {
+            val eb = makeChipButton(em, 0xAA1E2232.toInt(), Color.WHITE).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setOnClickListener { reactToCurrentPhoto(emoji = em, note = "") }
+            }
+            lightboxReactRow.addView(eb, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply { marginEnd = dp(4) })
+        }
+        val addNoteBtn = makeChipButton("📝 + Note", 0xAA26324A.toInt(), Color.parseColor("#7FE7FF")).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setOnClickListener { promptAddPhotoNote() }
+        }
+        lightboxReactRow.addView(addNoteBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply { marginStart = dp(4) })
+
         container.addView(lightboxTitle)
         container.addView(lightboxMeta)
+        container.addView(lightboxNotesText)
+        container.addView(lightboxReactRow)
 
         val navRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1594,6 +1678,8 @@ class MainActivity : AppCompatActivity() {
             "${item.width} × ${item.height}  ·  ${index + 1} / ${list.size}"
         }
         lightboxOpenExtBtn.visibility = if (item.isDocument && item.uri != null) View.VISIBLE else View.GONE
+        lightboxReactRow.visibility = if (!item.isDocument) View.VISIBLE else View.GONE
+        refreshLightboxNotesDisplay(item)
         lightboxOverlay.visibility = View.VISIBLE
 
         lifecycleScope.launch {
@@ -2043,6 +2129,10 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        if (::miniMapView.isInitialized && miniMapView.visibility == View.VISIBLE) {
+            val p = latestPeerState
+            miniMapView.updatePositions(renderer.camX, renderer.camZ, renderer.camYaw, p.connected, p.x, p.z)
+        }
         if (renderer.currentRoom == RoomType.APPS && !appLoungeOverlay.isDockedWatching) {
             if (now - lastAppPreviewMs > 1200L) {
                 lastAppPreviewMs = now
@@ -2084,6 +2174,15 @@ class MainActivity : AppCompatActivity() {
                         else Color.parseColor("#7FD6A4")
                     )
                     chatBtn.visibility = if (connected) View.VISIBLE else View.GONE
+                    micBtn.visibility = if (connected) View.VISIBLE else View.GONE
+                    if (::voiceChat.isInitialized) {
+                        if (connected && coopManager.peerIpAddress.isNotEmpty()) {
+                            voiceChat.startSession(coopManager.peerIpAddress)
+                            updateMicButtonVisual(txTalking = false, rxTalking = false)
+                        } else {
+                            voiceChat.stopSession()
+                        }
+                    }
                     updateCoopPrivacyLocks()
                     if (role == CoopRole.NONE) {
                         remoteHostPhotos = emptyList()
@@ -2096,6 +2195,7 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onPeerAvatarUpdated = { avatar ->
+                latestPeerState = avatar
                 renderer.setPeerAvatarState(avatar)
             },
             onRemoteVideoSync = { sync ->
@@ -2144,6 +2244,18 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     soundFx.playEmotePop()
                     renderer.triggerPeerEmote(em)
+                }
+            },
+            onRemotePhotoReaction = { photoKey, author, emoji, note ->
+                runOnUiThread {
+                    if (::photoNotesStore.isInitialized) {
+                        if (emoji.isNotEmpty()) photoNotesStore.addEmoji(photoKey, emoji)
+                        if (note.isNotEmpty()) photoNotesStore.addNote(photoKey, author, note)
+                        val cur = lightboxItems.getOrNull(lightboxIndex)
+                        if (lightboxOverlay.visibility == View.VISIBLE && cur != null && photoNotesStore.keyFor(cur) == photoKey) {
+                            refreshLightboxNotesDisplay(cur)
+                        }
+                    }
                 }
             }
         )
@@ -2400,6 +2512,7 @@ class MainActivity : AppCompatActivity() {
         lightboxBitmap?.recycle()
         lightboxBitmap = null
         thumbCache.evictAll()
+        if (::voiceChat.isInitialized) voiceChat.release()
         if (::soundFx.isInitialized) soundFx.release()
         if (::coopManager.isInitialized) coopManager.release()
         appLoungeOverlay.release()
@@ -2432,8 +2545,171 @@ class MainActivity : AppCompatActivity() {
                     closeMediaWindow()
                     topHudWrapper.visibility = View.GONE
                     crosshairRing.visibility = View.GONE
+                    miniMapView.visibility = View.GONE
                     avatarOverlay.visibility = View.VISIBLE
                     glView.queueEvent { renderer.openWardrobeMode() }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun hasMicPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun startMicWithPermCheck() {
+        if (!hasMicPermission()) {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        voiceChat.startTalking()
+    }
+
+    // Supports: Single Tap -> Mode Menu | Hold -> Hold-to-Talk | Double Tap -> Toggle Mic ON/OFF
+    private fun setupMicButtonGestures(btn: View) {
+        btn.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    micHoldTriggered = false
+                    micHoldStartRunnable?.let { uiHandler.removeCallbacks(it) }
+                    if (voiceChat.mode == VoiceMicMode.HOLD_TO_TALK) {
+                        val r = Runnable {
+                            micHoldTriggered = true
+                            micSingleTapRunnable?.let { uiHandler.removeCallbacks(it) }
+                            startMicWithPermCheck()
+                        }
+                        micHoldStartRunnable = r
+                        uiHandler.postDelayed(r, 190L)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    micHoldStartRunnable?.let { uiHandler.removeCallbacks(it) }
+                    if (micHoldTriggered) {
+                        micHoldTriggered = false
+                        voiceChat.stopTalking()
+                        return@setOnTouchListener true
+                    }
+                    val now = SystemClock.uptimeMillis()
+                    if (now - micLastTapMs < 320L) {
+                        micLastTapMs = 0L
+                        micSingleTapRunnable?.let { uiHandler.removeCallbacks(it) }
+                        if (voiceChat.mode == VoiceMicMode.DOUBLE_TAP_TOGGLE) {
+                            if (voiceChat.isTalking) voiceChat.stopTalking() else startMicWithPermCheck()
+                        } else {
+                            showMicModePicker()
+                        }
+                    } else {
+                        micLastTapMs = now
+                        val singleR = Runnable { showMicModePicker() }
+                        micSingleTapRunnable = singleR
+                        uiHandler.postDelayed(singleR, 330L)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    micHoldStartRunnable?.let { uiHandler.removeCallbacks(it) }
+                    if (micHoldTriggered) {
+                        micHoldTriggered = false
+                        voiceChat.stopTalking()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun showMicModePicker() {
+        val modes = arrayOf(
+            "🎙 Hold to Talk (Press & hold mic, release to mute)",
+            "🔁 Double-Tap Toggle (2x tap mic ON / 2x tap OFF)"
+        )
+        val checked = if (voiceChat.mode == VoiceMicMode.HOLD_TO_TALK) 0 else 1
+        AlertDialog.Builder(this)
+            .setTitle("Voice Chat Mic Mode")
+            .setSingleChoiceItems(modes, checked) { dlg, which ->
+                voiceChat.stopTalking()
+                voiceChat.mode = if (which == 0) VoiceMicMode.HOLD_TO_TALK else VoiceMicMode.DOUBLE_TAP_TOGGLE
+                updateMicButtonVisual(txTalking = false, rxTalking = false)
+                dlg.dismiss()
+                if (!hasMicPermission()) {
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                } else {
+                    val tip = if (which == 0) "Hold Mic button to speak" else "Double-tap Mic button to toggle ON/OFF"
+                    Toast.makeText(this, tip, Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun updateMicButtonVisual(txTalking: Boolean, rxTalking: Boolean) {
+        if (!::micBtn.isInitialized) return
+        when {
+            txTalking -> {
+                micBtn.text = "🔴 LIVE"
+                micBtn.background = makePillBg(0xFFFF3B4E.toInt(), Color.WHITE, dp(14).toFloat())
+                micBtn.setTextColor(Color.WHITE)
+            }
+            rxTalking -> {
+                micBtn.text = "🔊 Peer"
+                micBtn.background = makePillBg(0xFF00E5FF.toInt(), Color.WHITE, dp(14).toFloat())
+                micBtn.setTextColor(Color.parseColor("#08141E"))
+            }
+            else -> {
+                val tag = if (voiceChat.mode == VoiceMicMode.HOLD_TO_TALK) "🎙 Hold" else "🎙 2xTap"
+                micBtn.text = tag
+                micBtn.background = makePillBg(0xAA1B2A38.toInt(), 0x55D8AB5C.toInt(), dp(14).toFloat())
+                micBtn.setTextColor(Color.parseColor("#6CEEFF"))
+            }
+        }
+    }
+
+    private fun refreshLightboxNotesDisplay(item: MediaItem) {
+        if (!::photoNotesStore.isInitialized || item.isDocument) {
+            lightboxNotesText.visibility = View.GONE
+            return
+        }
+        val summary = photoNotesStore.formatSummary(photoNotesStore.keyFor(item))
+        if (summary.isEmpty()) {
+            lightboxNotesText.text = "Tap an emoji or '+ Note' to leave a reaction"
+            lightboxNotesText.setTextColor(0x88B8B0A0.toInt())
+        } else {
+            lightboxNotesText.text = summary
+            lightboxNotesText.setTextColor(Color.parseColor("#FFD166"))
+        }
+        lightboxNotesText.visibility = View.VISIBLE
+    }
+
+    private fun reactToCurrentPhoto(emoji: String, note: String) {
+        val item = lightboxItems.getOrNull(lightboxIndex) ?: return
+        if (item.isDocument) return
+        val key = photoNotesStore.keyFor(item)
+        val me = if (::coopManager.isInitialized) coopManager.localPlayerName else "Me"
+        if (emoji.isNotEmpty()) photoNotesStore.addEmoji(key, emoji)
+        if (note.isNotEmpty()) photoNotesStore.addNote(key, me, note)
+        refreshLightboxNotesDisplay(item)
+        if (::coopManager.isInitialized) {
+            coopManager.sendPhotoReaction(key, emoji, note)
+        }
+    }
+
+    private fun promptAddPhotoNote() {
+        val item = lightboxItems.getOrNull(lightboxIndex) ?: return
+        val input = EditText(this).apply {
+            hint = "Write a note for this photo..."
+            setSingleLine(true)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Add Sticky Note")
+            .setView(input)
+            .setPositiveButton("Post") { _, _ ->
+                val txt = input.text.toString().trim()
+                if (txt.isNotEmpty()) {
+                    reactToCurrentPhoto(emoji = "", note = txt)
                 }
             }
             .setNegativeButton("Cancel", null)
